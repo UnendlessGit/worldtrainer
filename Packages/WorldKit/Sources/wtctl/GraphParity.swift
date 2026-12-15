@@ -12,7 +12,7 @@ enum GraphParity {
         let g = WaypointGraph(base: try Waypoint.loadBase(URL(fileURLWithPath: weights)))
         let names = r.keys.filter { $0.hasPrefix("p.") }.map { String($0.dropFirst(2)) }.sorted()
         let z = r["z"]!, e = r["e"]!, sig = r["sig"]!, T = z.dim(1), q = Array(6 ..< 6 + T)
-        let m = WaypointGraph.masks(queries: q), pos = MLXArray(q.map(Int32.init), [1, T])
+        let m = g.masks(queries: q), pos = MLXArray(q.map(Int32.init), [1, T])
         let s = sig.reshaped(1, T, 1, 1), x = (1 - s) * z + s * e
         let f = valueAndGrad({ (a: [MLXArray]) -> [MLXArray] in
             let v = g(Dictionary(uniqueKeysWithValues: zip(names, a)), x: x, sigma: sig, controls: r["c"]!, positions: pos, masks: m).0.asType(.float32)

@@ -78,7 +78,7 @@ public struct LatentStore {
             for p in 0 ..< phases where !FileManager.default.fileExists(atPath: url(m.id, phase: p).path) { jobs.append(Job(url: r, id: m.id, phase: p)) }
         }
         let total = recordings.count * phases, before = total - jobs.count
-        let w = Self.width, h = Self.height, n = Waypoint.framesPerChunk, frame = w * h * 3
+        let w = Self.width, h = Self.height, n = WorldShape.waypoint.framesPerChunk, frame = w * h * 3
         let picture = picture
         func load(_ j: Job) throws -> Loaded {
             let v = try RecordingView(j.url, picture: picture), start = v.first + Self.phases[j.phase] / picture.fps

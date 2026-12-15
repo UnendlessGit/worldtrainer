@@ -48,7 +48,7 @@ public enum WorldLoader {
 }
 
 final class WaypointDrawer: WorldDrawer {
-    let framesPerChunk = Waypoint.framesPerChunk, width = 512, height = 256, contextChunks = 16
+    let framesPerChunk = WorldShape.waypoint.framesPerChunk, width = 512, height = 256, contextChunks = 16
     private let player: WaypointPlayer, codec: TinyCodec, mouseScale: Float
     /// Everything seen and drawn lately, so play can rewind and moments can be saved.
     private var latents: [Int: MLXArray] = [:], rows: [Int: [Float]] = [:]
@@ -98,7 +98,7 @@ final class WaypointDrawer: WorldDrawer {
 
     func export() -> [String: MLXArray] {
         let p = position
-        let keep = latents.keys.filter { $0 < p && (p - $0 <= 32 || ($0 % Waypoint.globalDilation == 0 && p - $0 <= 160)) }.sorted()
+        let keep = latents.keys.filter { $0 < p && (p - $0 <= 32 || ($0 % player.shape.globalDilation == 0 && p - $0 <= 160)) }.sorted()
         return ["position": MLXArray(Int32(p)), "index": MLXArray(keep.map(Int32.init)), "latents": stacked(keep.map { latents[$0]! }).asType(.float16),
                 "controls": MLXArray(keep.flatMap { rows[$0]! }, [keep.count, ControlVector.width])]
     }

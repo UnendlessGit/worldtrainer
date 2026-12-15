@@ -16,6 +16,7 @@ do {
     switch args.first {
     case "parity": try Parity.run(option("ref") ?? "", weights: option("weights") ?? "", vae: option("vae") ?? "")
     case "bench": try Bench.play(weights: option("weights") ?? "", vae: option("vae") ?? "")
+    case "train": try TrainCommand.run(world: option("world") ?? "", library: option("library") ?? AppPaths.standard.libraryRoot.path, cache: option("cache"), pretrained: option("pretrained"))
     case "graph-parity": try GraphParity.run(option("ref") ?? "", weights: option("weights") ?? "")
     case "prep": try GraphParity.prepare(library: option("library") ?? "", cache: option("cache") ?? "", vae: option("vae") ?? "", limit: Int(option("limit") ?? "10")!)
     case "smooth":

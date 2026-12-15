@@ -33,7 +33,7 @@ enum Bench {
         let codec = try TinyCodec(url: URL(fileURLWithPath: vae))
         let player = WaypointPlayer(weights: try Waypoint.loadBase(URL(fileURLWithPath: weights)))
         let c = Waypoint.controlRow([Float](repeating: 0, count: 259), mouseScale: 1)
-        for _ in 0 ..< 17 { player.observe(MLXArray.zeros(Waypoint.latentShape), control: c) }
+        for _ in 0 ..< 17 { player.observe(MLXArray.zeros(WorldShape.waypoint.latentShape), control: c) }
         for steps in [4, 3, 2] {
             let s: [Float] = Waypoint.playSchedule(steps: steps)
             eval(player.next(control: c, schedule: s)); player.settle()

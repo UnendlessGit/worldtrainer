@@ -7,18 +7,42 @@ import MLXRandom
 /// Waypoint 1.5 (360p): an autoregressive diffusion transformer that draws one chunk (4 frames) at
 /// a time from its memory of earlier chunks and the controls. Written from the published
 /// architecture and weights (Overworld, Apache 2.0).
-public enum Waypoint {
-    public static let dim = 2048, heads = 32, kvHeads = 16, layers = 24, headDim = 64
-    public static let latentChannels = 32, patch = 2, gridHeight = 8, gridWidth = 16
-    public static let tokens = gridHeight * gridWidth
-    public static let patchWidth = latentChannels * patch * patch
-    public static let framesPerChunk = 4
+public struct WorldShape: Hashable, Sendable, Codable {
+    public var dim = 2048, layers = 24
+    /// Queries get twice the heads of keys and values.
+    public var headDim = 64
+    public var heads: Int { dim / headDim }
+    public var kvHeads: Int { max(1, heads / 2) }
+    public var mlpRatio = 4
+    public var gridHeight = 8, gridWidth = 16
+    /// Frames drawn at a time.
+    public var framesPerChunk = 4
     /// Every layer but the long-memory ones sees this many chunks back.
-    public static let localWindow = 16
+    public var localWindow = 16
     /// Every 4th layer instead sees each 8th chunk of the last 128.
-    public static let globalWindow = 128, globalDilation = 8
-    public static func isGlobal(_ layer: Int) -> Bool { (layer + 1) % 4 == 0 }
-    public static func hasControls(_ layer: Int) -> Bool { layer % 3 == 0 }
+    public var globalWindow = 128, globalDilation = 8
+    /// One set of noise-level heads for all layers (smaller models) instead of one per layer.
+    public var sharesHeads = false
+    public init() {}
+    /// Waypoint 1.5 (360p), as released.
+    public static let waypoint = WorldShape()
+    /// A from-scratch world: one frame at a time.
+    public static func scratch(dim: Int, layers: Int, memory: Int) -> WorldShape {
+        var s = WorldShape()
+        s.dim = dim; s.layers = layers; s.framesPerChunk = 1; s.localWindow = memory; s.globalWindow = memory * 8; s.sharesHeads = true
+        return s
+    }
+    public var tokens: Int { gridHeight * gridWidth }
+    public var patchWidth: Int { Waypoint.latentChannels * Waypoint.patch * Waypoint.patch }
+    public var latentShape: [Int] { [Waypoint.latentChannels, gridHeight * Waypoint.patch, gridWidth * Waypoint.patch] }
+    public func isGlobal(_ layer: Int) -> Bool { (layer + 1) % 4 == 0 }
+    public func hasControls(_ layer: Int) -> Bool { layer % 3 == 0 }
+    func head(_ layer: Int, _ name: String) -> String { sharesHeads ? "heads.\(name)" : Waypoint.block(layer, name) }
+}
+
+public enum Waypoint {
+    public static let latentChannels = 32, patch = 2
+    static let gridHeight = 8, gridWidth = 16, tokens = 128, patchWidth = 128
     /// Noise levels the pretrained model draws through (1 = pure noise, 0 = clean).
     public static let schedule: [Float] = [1.0, 0.9, 0.75, 0.3, 0.0]
 
@@ -26,25 +50,26 @@ public enum Waypoint {
     public static let playSchedules: [[Float]] = [[1, 0.9, 0.75, 0.3, 0], [1, 0.75, 0.3, 0], [1, 0.75, 0]]
     public static func playSchedule(steps: Int) -> [Float] { playSchedules.first { $0.count == steps + 1 } ?? playSchedules[0] }
 
-    public static let latentShape = [latentChannels, gridHeight * patch, gridWidth * patch]
+    static let latentShape = [32, 16, 32]
 
     static func block(_ i: Int, _ name: String) -> String { "transformer.blocks.\(i).\(name)" }
 
     /// Linear layers a fine-tune adapts with low-rank updates.
-    public static let loraTargets: [String] = (0 ..< layers).flatMap { i -> [String] in
+    public static let loraTargets: [String] = (0 ..< WorldShape.waypoint.layers).flatMap { i -> [String] in
         var t = ["attn.q_proj", "attn.k_proj", "attn.v_proj", "attn.out_proj", "dit_mlp.fc1", "dit_mlp.fc2"]
-        if hasControls(i) { t += ["ctrl_mlpfusion.fc1_x", "ctrl_mlpfusion.fc1_c", "ctrl_mlpfusion.fc2"] }
+        if WorldShape.waypoint.hasControls(i) { t += ["ctrl_mlpfusion.fc1_x", "ctrl_mlpfusion.fc1_c", "ctrl_mlpfusion.fc2"] }
         return t.map { block(i, $0) }
     }
     /// Small parts a fine-tune trains whole: the control input, and the way in and out of the latents.
     public static let fullyTrained = ["ctrl_emb.mlp.fc1.weight", "ctrl_emb.mlp.fc2.weight", "pin", "pout", "bout", "out_norm.fc.weight"]
-        + (0 ..< layers).map { block($0, "attn.v_lamb") }
+        + (0 ..< WorldShape.waypoint.layers).map { block($0, "attn.v_lamb") }
 
     /// Loads the released checkpoint. The convolutions in and out of the latents become plain matrices.
     public static func loadBase(_ url: URL, dtype: DType = .bfloat16) throws -> [String: MLXArray] {
         var w = try loadArrays(url: url).mapValues { $0.asType(dtype) }
         guard let pin = w.removeValue(forKey: "patchify.weight"), let pout = w.removeValue(forKey: "unpatchify.weight"),
               let bout = w.removeValue(forKey: "unpatchify.bias") else { throw WorldModelError.badWeights(url.lastPathComponent) }
+        let dim = WorldShape.waypoint.dim
         w["pin"] = pin.reshaped(dim, patchWidth).T
         w["pout"] = pout.reshaped(dim, patchWidth)
         w["bout"] = repeated(bout, count: patch * patch)
@@ -75,6 +100,38 @@ public enum Waypoint {
         }
         for n in fullyTrained { p[n] = base[n]!.asType(.float32) }
         return p
+    }
+
+    /// Starting weights of a from-scratch world. Every layer's way out starts at zero, so training
+    /// begins from a model that changes nothing and learns from there.
+    public static func fresh(_ s: WorldShape, seed: UInt64 = 0) -> [String: MLXArray] {
+        var w: [String: MLXArray] = [:], key = MLXRandom.key(seed)
+        func add(_ n: String, _ out: Int, _ inp: Int, zero: Bool = false) {
+            let (a, b) = MLXRandom.split(key: key); key = a
+            w[n + ".weight"] = zero ? MLXArray.zeros([out, inp]) : MLXRandom.normal([out, inp], key: b) / Float(inp).squareRoot()
+        }
+        let D = s.dim, kv = s.kvHeads * s.headDim
+        add("ctrl_emb.mlp.fc1", D * 4, ControlWidth.value); add("ctrl_emb.mlp.fc2", D, D * 4)
+        add("denoise_step_emb.mlp.fc1", D * 4, 512); add("denoise_step_emb.mlp.fc2", D, D * 4)
+        add("out_norm.fc", 2 * D, D, zero: true)
+        for i in 0 ..< s.layers {
+            add(block(i, "attn.q_proj"), s.heads * s.headDim, D); add(block(i, "attn.k_proj"), kv, D); add(block(i, "attn.v_proj"), kv, D)
+            add(block(i, "attn.out_proj"), D, D, zero: true)
+            add(block(i, "dit_mlp.fc1"), D * s.mlpRatio, D); add(block(i, "dit_mlp.fc2"), D, D * s.mlpRatio, zero: true)
+            if s.hasControls(i) { add(block(i, "ctrl_mlpfusion.fc1_x"), D, D); add(block(i, "ctrl_mlpfusion.fc1_c"), D, D); add(block(i, "ctrl_mlpfusion.fc2"), D, D, zero: true) }
+            w[block(i, "attn.v_lamb")] = MLXArray(Float(0.5))
+            for h in ["attn_cond_head", "mlp_cond_head"] {
+                w[block(i, h + ".bias_in")] = MLXArray.zeros([D])
+                // each layer's own gate keeps shared heads flexible
+                w[block(i, h + ".gate")] = MLXArray.ones([D])
+            }
+        }
+        for h in ["attn_cond_head", "mlp_cond_head"] { for j in 0 ..< 3 { add("heads.\(h).cond_proj.\(j)", D, D, zero: j < 2) } }
+        let (a, b) = MLXRandom.split(key: key)
+        w["pin"] = MLXRandom.normal([s.patchWidth, D], key: a) / Float(s.patchWidth).squareRoot()
+        _ = b
+        w["pout"] = MLXArray.zeros([D, s.patchWidth]); w["bout"] = MLXArray.zeros([s.patchWidth])
+        return w
     }
 
     // MARK: Latents ↔ tokens
@@ -112,11 +169,7 @@ public enum WorldModelError: Error, LocalizedError {
 }
 
 /// RMS normalisation without learned weights.
-private let onesByWidth: [Int: MLXArray] = [64: MLXArray.ones([64], dtype: .bfloat16), 2048: MLXArray.ones([2048], dtype: .bfloat16)]
-func rms(_ x: MLXArray) -> MLXArray {
-    let d = x.dim(-1)
-    return MLXFast.rmsNorm(x, weight: (onesByWidth[d] ?? MLXArray.ones([d])).asType(x.dtype), eps: 1e-6)
-}
+func rms(_ x: MLXArray) -> MLXArray { MLXFast.rmsNorm(x, weight: MLXArray.ones([x.dim(-1)], dtype: x.dtype), eps: 1e-6) }
 
 /// Rotary positions over (x, y, time), applied to interleaved pairs.
 struct WaypointRope {
@@ -158,3 +211,5 @@ enum WaypointNoise {
         return matmul(h, w["denoise_step_emb.mlp.fc2.weight"]!.asType(.float32).T).asType(dtype)
     }
 }
+
+enum ControlWidth { static let value = 259 }

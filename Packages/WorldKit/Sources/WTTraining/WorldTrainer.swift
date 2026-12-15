@@ -1,0 +1,103 @@
+import Foundation
+import MLX
+import WTCore
+import WTMedia
+import WTModel
+
+/// Pause, resume and stop, from any thread.
+public final class TrainingControl: @unchecked Sendable {
+    private let cond = NSCondition()
+    private var paused = false, stopped = false
+    public init() {}
+    public func pause() { cond.lock(); paused = true; cond.unlock() }
+    public func resume() { cond.lock(); paused = false; cond.broadcast(); cond.unlock() }
+    public func stop() { cond.lock(); stopped = true; paused = false; cond.broadcast(); cond.unlock() }
+    public var isStopped: Bool { cond.lock(); defer { cond.unlock() }; return stopped }
+    public var isPaused: Bool { cond.lock(); defer { cond.unlock() }; return paused }
+    /// Blocks while paused.
+    func wait() { cond.lock(); while paused, !stopped { cond.wait() }; cond.unlock() }
+}
+
+/// Runs one training job from prepared recordings to a playable world. Blocking; call it on its own thread.
+public final class WorldTrainer {
+    let request: WorldTrainingRequest, control: TrainingControl
+    private let emitEvent: (TrainingEvent) -> Void
+    let package: WorldPackage
+    private var log: FileHandle?
+
+    public init(_ r: WorldTrainingRequest, control: TrainingControl, emit: @escaping (TrainingEvent) -> Void) {
+        request = r; self.control = control; emitEvent = emit; package = WorldPackage(url: r.world)
+    }
+
+    func emit(_ e: TrainingEvent) {
+        switch e {
+        case .progress(let p): write(WorldLogLine(progress: p))
+        case .validation(let m): write(WorldLogLine(metrics: m))
+        default: break
+        }
+        emitEvent(e)
+    }
+    private func write(_ l: WorldLogLine) {
+        guard var d = try? TrainingJSON.encoder().encode(l) else { return }
+        d.append(10)
+        if log == nil {
+            if !FileManager.default.fileExists(atPath: package.logURL.path) { FileManager.default.createFile(atPath: package.logURL.path, contents: nil) }
+            log = try? FileHandle(forWritingTo: package.logURL)
+            _ = try? log?.seekToEnd()
+        }
+        try? log?.write(contentsOf: d)
+    }
+
+    /// Writes what the data says about the game, leaving everything else in `world.json` as the app has it.
+    func save(facts: WorldFacts) {
+        if var d = try? package.read() { d.facts = facts; try? package.write(d) }
+        emit(.facts(facts))
+    }
+
+    public func run() {
+        do {
+            let d = try package.read()
+            Memory.memoryLimit = Int(request.memoryLimitGB * 1_073_741_824)
+            Memory.cacheLimit = 2 << 30
+            switch d.engine {
+            case .waypoint: try WaypointTrainer(self, d).run()
+            case .scratch: throw WorldModelError.unsupported("From-scratch training isn't available yet.")
+            }
+            emit(.phase(control.isStopped ? .stopped : .finished, ""))
+        } catch {
+            let m = (error as? LocalizedError)?.errorDescription ?? "\(error)"
+            emit(.failed(m)); emit(.phase(.failed, m))
+        }
+        try? log?.close()
+        Memory.clearCache()
+    }
+
+    func pretrained(_ f: PretrainedFile) throws -> URL {
+        let u = request.pretrainedRoot.appendingPathComponent(f.name)
+        guard FileManager.default.fileExists(atPath: u.path) else { throw WorldModelError.missing("The download “\(f.name)” (Settings › Downloads)") }
+        return u
+    }
+
+    /// Prepares every recording (skipping what is ready) and opens it for sampling.
+    func prepareData(_ d: WorldDefinition, codec: TinyCodec) throws -> (train: ClipSampler, held: ClipSampler?) {
+        emit(.phase(.preparing, ""))
+        let store = try LatentStore(cacheRoot: request.cacheRoot, picture: d.picture)
+        let held = Set(request.heldOutRecordings)
+        try store.prepare(request.trainRecordings + request.heldOutRecordings, codec: codec, cancelled: { self.control.wait(); return self.control.isStopped },
+                          progress: { self.emit(.preparation($0)) }, problem: { self.emit(.log($0)) })
+        if control.isStopped { throw CancellationError() }
+        func open(_ urls: [URL], phases: Range<Int>) -> [LatentFile] {
+            urls.flatMap { u -> [LatentFile] in
+                guard let id = try? RecordingIO.readMeta(u).id else { return [] }
+                return phases.compactMap { try? LatentFile(store.url(id, phase: $0)) }
+            }
+        }
+        let train = ClipSampler(open(request.trainRecordings.filter { !held.contains($0) }, phases: 0 ..< 2), mouseScale: d.facts?.mouseScale, seed: 1)
+        guard train.totalChunks > 0, train.longest >= 16 else { throw WorldModelError.noData("There isn't enough footage to learn from. Record at least a few clips longer than \(Int(16 * 4 / d.picture.fps)) seconds.") }
+        let h = open(request.heldOutRecordings, phases: 0 ..< 1)
+        let heldOut = h.contains { $0.chunks >= 16 } ? ClipSampler(h, mouseScale: train.mouseScale, seed: 2) : nil
+        save(facts: WorldFacts(mouseScale: train.mouseScale, aspect: train.aspect, controls: train.controls, usesMouse: train.usesMouse,
+                               seconds: Double(train.totalChunks) / 2 * 4 / d.picture.fps, recordings: request.trainRecordings.count))
+        return (train, heldOut)
+    }
+}

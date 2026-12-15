@@ -1,0 +1,295 @@
+import Foundation
+import MLX
+import MLXNN
+import MLXRandom
+import WTCore
+import WTMedia
+import WTModel
+
+/// Teaches the pretrained model a game, in two stages that share one frozen copy of it:
+///
+/// 1. **Teacher** ("Learning the game"). Learns to clean up noisy pictures of your recordings, given
+///    what came before and the controls. Accurate, but needs many steps per picture.
+/// 2. **Player** ("Practising long play"). Draws in a few steps and learns from its *own* play:
+///    a critic tracks how its pictures differ from real ones as the teacher sees them, and the
+///    player moves to close that gap (distribution matching with self-forcing). This keeps the
+///    speed and sharpness of the original, adds your game, and stops errors from piling up.
+final class WaypointTrainer {
+    typealias Parameters = [String: MLXArray]
+    let job: WorldTrainer, d: WorldDefinition
+    let T = 16, N = WorldShape.waypoint.tokens, shape = WorldShape.waypoint
+    let levels = Array(Waypoint.schedule.dropLast())
+
+    var base: Parameters = [:]
+    var graph: WaypointGraph!
+    var codec: TinyCodec!
+    var data: ClipSampler!, held: ClipSampler?
+    var teacher: Parameters = [:], teacherAverage: MovingAverage!, teacherAdam: NamedAdam!
+    var rng = SeededRandom(7)
+    private var maskCache: [String: (local: MLXArray, global: MLXArray)] = [:]
+    /// Steps over the world's whole life, and where this run began.
+    var step = 0, runStart = 0, total = 0
+    var secondsPerStep = 0.0, losses: [Float] = []
+    /// Chunks learned from in this run.
+    var chunksSeen = 0.0
+
+    init(_ job: WorldTrainer, _ d: WorldDefinition) { self.job = job; self.d = d }
+
+    // MARK: Run
+
+    func run() throws {
+        codec = try TinyCodec(url: job.pretrained(.codec))
+        let weights = try job.pretrained(.waypoint)
+        (data, held) = try job.prepareData(d, codec: codec)
+        Memory.clearCache()
+        base = try Waypoint.loadBase(weights)
+        graph = WaypointGraph(base: base)
+        try load()
+        let plan = plan()
+        job.emit(.log("\(plan.teacher) teacher steps, \(plan.player) player steps"))
+        total = step + plan.teacher + plan.player
+        if plan.teacher > 0 { try learnGame(steps: plan.teacher) }
+        if plan.player > 0, !job.control.isStopped { try practise(steps: plan.player) }
+    }
+
+    /// How this run splits its steps. Player steps cost about five times as much as teacher steps.
+    private func plan() -> (teacher: Int, player: Int) {
+        let t = d.training
+        let all = t.steps > 0 ? t.steps : WorldTraining.automaticSteps(seconds: Double(data.totalChunks) / 2 * 4 / d.picture.fps, clipSeconds: Double(T) * 4 / d.picture.fps)
+        let player = Int(Double(all) * t.selfPlayShare)
+        return (max(0, all - player), player)
+    }
+
+    // MARK: Checkpoints
+
+    private static func rateShare(_ n: String) -> Float { n.hasSuffix(".A") || n.hasSuffix(".B") ? 1 : 0.1 }
+
+    func load() throws {
+        let last = job.package.checkpoints().filter { job.request.resumeFrom == nil || $0.name == job.request.resumeFrom }.max { $0.step < $1.step }
+        if let last {
+            step = last.step
+            let dir = job.package.checkpoint(last.name)
+            let t = try? loadArrays(url: dir.appendingPathComponent("trainer.safetensors"))
+            teacher = Self.part(t ?? [:], "teacher.") ?? Waypoint.makeTunable(base, rank: d.training.rank)
+            restored = t ?? [:]
+            player = try loadArrays(url: job.package.weights(last.name)).mapValues { $0.asType(.float32) }
+        } else if let u = job.request.startWeights {
+            player = try loadArrays(url: u).mapValues { $0.asType(.float32) }
+            let t = try? loadArrays(url: u.deletingLastPathComponent().appendingPathComponent("trainer.safetensors"))
+            teacher = Self.part(t ?? [:], "teacher.") ?? Waypoint.makeTunable(base, rank: d.training.rank)
+        } else {
+            teacher = Waypoint.makeTunable(base, rank: d.training.rank)
+        }
+        teacher = teacher.mapValues { $0.asType(.float32) }
+        eval(Array(teacher.values) + Array(player.values))
+        runStart = step
+    }
+    var restored: Parameters = [:]
+    /// What Play uses. Empty until the second stage starts: then the pretrained model plays as it came.
+    var player: Parameters = [:]
+
+    static func part(_ a: Parameters, _ prefix: String) -> Parameters? {
+        let p = a.filter { $0.key.hasPrefix(prefix) }
+        return p.isEmpty ? nil : Dictionary(uniqueKeysWithValues: p.map { (String($0.key.dropFirst(prefix.count)), $0.value) })
+    }
+
+    func save(_ name: String, score: Double?, extra: Parameters = [:]) throws {
+        job.emit(.phase(.saving, ""))
+        let fm = FileManager.default, dir = job.package.checkpoint(name), tmp = job.package.checkpoint("." + name + ".partial")
+        try? fm.removeItem(at: tmp)
+        try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+        let p = player.isEmpty ? Waypoint.makeTunable(base, rank: d.training.rank) : player
+        try MLX.save(arrays: p.mapValues { $0.asType(.bfloat16) }, url: tmp.appendingPathComponent("weights.safetensors"))
+        var t = Dictionary(uniqueKeysWithValues: (teacherAverage?.values ?? teacher).map { ("teacher." + $0.key, $0.value.asType(.float32)) })
+        t.merge(extra) { $1 }
+        try MLX.save(arrays: t, url: tmp.appendingPathComponent("trainer.safetensors"))
+        try? fm.removeItem(at: dir)
+        try fm.moveItem(at: tmp, to: dir)
+        let info = CheckpointInfo(name: name, step: step, heldOut: score)
+        try job.package.writeInfo(info)
+        job.emit(.checkpoint(info))
+        // Keep the newest few, and always the best one and the one the user picked for Play.
+        let chosen = (try? job.package.read())?.playsCheckpoint
+        for c in job.package.checkpoints().filter({ !$0.isBest && $0.name != chosen }).sorted(by: { $0.step > $1.step }).dropFirst(max(1, d.training.keepCheckpoints)) {
+            try? fm.removeItem(at: job.package.checkpoint(c.name))
+        }
+    }
+
+    // MARK: Stage 1 - the teacher
+
+    struct Batch { var z: MLXArray; var controls: MLXArray; var positions: [Int]; var clean: Int }
+
+    func rows(_ c: [[Float]]) -> [[Float]] { c.map { Waypoint.controlRow($0, mouseScale: data.mouseScale) } }
+    func tokens(_ z: MLXArray) -> MLXArray { Waypoint.toTokens(z.asType(.float32).reshaped([z.dim(0)] + shape.latentShape)) }
+
+    /// A stretch of play, or a few far-back glimpses followed by a stretch, which teaches long memory.
+    func batch() -> Batch {
+        let half = T / 2
+        if data.random() < d.training.longMemoryShare {
+            var n = data.int(half ..< 17)
+            while n * 8 + half > data.longest, n > half { n -= 1 }
+            if n * 8 + half <= data.longest, let c = data.clip(n * 8 + half) {
+                let back = (0 ..< n).map { $0 * 8 }.shuffled(using: &rng).prefix(half).sorted()
+                let ix = back + (0 ..< half).map { n * 8 + $0 }, t0 = data.int(0 ..< 64) * 8, r = rows(c.controls)
+                return Batch(z: tokens(c.latents[MLXArray(ix.map(Int32.init))]), controls: MLXArray(ix.flatMap { r[$0] }, [T, ControlVector.width]), positions: ix.map { t0 + $0 }, clean: half)
+            }
+        }
+        let c = data.clip(T)!, t0 = data.int(0 ..< 512)
+        let clean = data.random() < 0.6 ? data.int(0 ..< T - 3) : 0
+        return Batch(z: tokens(c.latents), controls: MLXArray(rows(c.controls).flatMap { $0 }, [T, ControlVector.width]), positions: (0 ..< T).map { t0 + $0 }, clean: clean)
+    }
+
+    /// One noise level per chunk: mostly the levels Play draws through, sometimes shared by the whole stretch.
+    func noise(clean: Int) -> (levels: [Float], history: [Float]) {
+        func level() -> Float { data.random() < 0.6 ? levels[data.int(0 ..< levels.count)] : Float(data.random()) }
+        var s = (0 ..< T).map { _ in data.random() < 0.2 ? 0 : level() }
+        if data.random() < 0.35 { let one = level(); s = s.map { _ in one } }
+        for i in 0 ..< clean { s[i] = 0 }
+        if s.allSatisfy({ $0 == 0 }) { s[T - 1] = level() }
+        let h = (0 ..< T).map { i -> Float in i < clean && data.random() < 0.5 ? Float(data.random() * 0.1) : 0 }
+        return (s, h)
+    }
+
+    func masks(_ positions: [Int]) -> (local: MLXArray, global: MLXArray) {
+        let key = positions.map { String($0 - positions[0]) }.joined(separator: ",") + "|\(positions[0] % 8)"
+        if let m = maskCache[key] { return m }
+        if maskCache.count > 48 { maskCache = [:] }
+        let m = graph.masks(queries: positions)
+        maskCache[key] = m
+        return m
+    }
+
+    /// Velocity error on the noisy chunks. Inputs: pictures, controls, positions, levels, history noise, two noises, masks.
+    func teacherLoss(_ p: Parameters, _ a: [MLXArray]) -> [MLXArray] {
+        let z = a[0], s = a[3].reshaped(1, T, 1, 1), h = a[4].reshaped(1, T, 1, 1), e = a[5]
+        let seen = (1 - h) * z + h * a[6]
+        let v = graph(p, x: (1 - s) * seen + s * e, sigma: a[3], controls: a[1], positions: a[2], masks: (a[7], a[8])).0.asType(.float32)
+        let each = mean(square(v - (e - z)), axes: [0, 2, 3]), w = (a[3][0] .> 0).asType(.float32)
+        return [sum(each * w) / maximum(sum(w), MLXArray(Float(1)))]
+    }
+
+    private func learnGame(steps: Int) throws {
+        job.emit(.phase(.training, ""))
+        if teacherAdam == nil {
+            teacherAverage = MovingAverage(teacher, decay: 0.998)
+            teacherAdam = NamedAdam(teacher, rateShare: Self.rateShare, loss: { [unowned self] in self.teacherLoss($0, $1) })
+        }
+        let first = step
+        var clock = Date(), timed = 0
+        for k in 1 ... steps {
+            job.control.wait()
+            if job.control.isStopped { break }
+            let b = batch(), n = noise(clean: b.clean), m = masks(b.positions)
+            let c = data.random() < d.training.controlDropout ? b.controls * 0 : b.controls
+            let rate = d.training.learningRate * min(1, Double(k) / 100) * (0.05 + 0.95 * 0.5 * (1 + cos(.pi * Double(k) / Double(steps))))
+            let shape = [1, T, N, shape.patchWidth]
+            let (p, out) = teacherAdam.update(teacher, rate: Float(rate), inputs: [
+                b.z.expandedDimensions(axis: 0), c.expandedDimensions(axis: 0), MLXArray(b.positions.map(Int32.init), [1, T]),
+                MLXArray(n.levels, [1, T]), MLXArray(n.history, [1, T]), MLXRandom.normal(shape), MLXRandom.normal(shape), m.local, m.global])
+            teacher = p
+            teacherAverage.add(p)
+            eval(out + Array(p.values) + teacherAdam.arrays + Array(teacherAverage.values.values))
+            step = first + k; chunksSeen += Double(T)
+            losses.append(out[0].item(Float.self)); timed += 1
+            if k == 3 { clock = Date(); timed = 0; Memory.peakMemory = 0 } // leave compiling out of the pace
+            if k % 10 == 0 {
+                if timed > 0 { secondsPerStep = Date().timeIntervalSince(clock) / Double(timed) }
+                if timed >= 100 { clock = Date(); timed = 0 }
+                progress(rate: rate)
+            }
+            if k % d.training.validateEvery == 0 || k == steps {
+                job.emit(.phase(.validating, ""))
+                let m = check(teacherAverage.values)
+                job.emit(.validation(m))
+                if k % d.training.previewEvery == 0 || k == steps { try preview(Waypoint.merge(base, tuned: teacherAverage.values), schedule: (0 ... 16).map { 1 - Float($0) / 16 }, seconds: 6) }
+                try save("step-\(step)", score: nil)
+                job.emit(.phase(.training, ""))
+                clock = Date(); timed = 0
+            }
+        }
+        if job.control.isStopped, step > first { try save("step-\(step)", score: nil) }
+    }
+
+    func progress(rate: Double) {
+        let recent = losses.suffix(50)
+        let perStep = Double(T) * 4 / d.picture.fps
+        job.emit(.progress(WorldProgress(step: step, totalSteps: max(total, step), runStart: runStart, loss: Double(recent.reduce(0, +)) / Double(max(1, recent.count)), learningRate: rate,
+                                         secondsPerStep: secondsPerStep, gameSecondsPerSecond: secondsPerStep > 0 ? perStep / secondsPerStep : 0,
+                                         passes: chunksSeen / Double(max(1, data.totalChunks)), peakMemoryGB: Double(Memory.peakMemory) / 1e9)))
+        if losses.count > 400 { losses.removeFirst(200) }
+    }
+
+    // MARK: Checks
+
+    private var checkClips: [(z: MLXArray, c: [[Float]])] = [], turnClips: [(z: MLXArray, c: [[Float]])] = []
+    private lazy var checkLoss: ([MLXArray]) -> [MLXArray] = {
+        let names = teacher.keys.sorted()
+        return compile { [unowned self] (a: [MLXArray]) -> [MLXArray] in
+            let p = Dictionary(uniqueKeysWithValues: zip(names, a[6...])), s = a[3].reshaped(1, T, 1, 1)
+            let v = graph(p, x: (1 - s) * a[0] + s * a[4], sigma: a[3], controls: a[1], positions: a[2], masks: (a[5][0], a[5][1])).0.asType(.float32)
+            return [mean(square(v[0, -1] - (a[4] - a[0])[0, -1]))]
+        }
+    }()
+
+    private func pickClips() {
+        guard checkClips.isEmpty else { return }
+        let s = held ?? data!
+        for _ in 0 ..< 16 { if let c = s.clip(T) { checkClips.append((tokens(c.latents), c.controls)) } }
+        // Turning clips: one direction held for most of the last second.
+        for (f, file) in s.files.enumerated() where turnClips.count < 24 && file.chunks >= T {
+            let c = file.controls(0 ..< file.chunks)
+            var e = T
+            while e <= file.chunks, turnClips.count < 24 {
+                let turn = abs((e - 4 ..< e).reduce(Float(0)) { $0 + c[$1][65] - c[$1][68] + c[$1][37] - c[$1][39] })
+                if turn > 2.2, !s.isLeftOut(file: f, e - T ..< e) { turnClips.append((tokens(file.latents(e - T ..< e)), Array(c[e - T ..< e]))); e += max(T, file.chunks / 3) } else { e += 1 }
+            }
+        }
+    }
+
+    /// Next-chunk error on held-out clips, and how much worse it gets when left and right are swapped.
+    func check(_ p: Parameters) -> WorldMetrics {
+        pickClips()
+        let names = teacher.keys.sorted(), m = masks(Array(0 ..< T)), both = stacked([m.local, m.global])
+        func error(_ z: MLXArray, _ c: [[Float]], _ level: Float, _ i: Int) -> Double {
+            let s = [Float](repeating: 0, count: T - 1) + [level]
+            return Double(checkLoss([z.expandedDimensions(axis: 0), MLXArray(rows(c).flatMap { $0 }, [1, T, ControlVector.width]), MLXArray((0 ..< T).map(Int32.init), [1, T]), MLXArray(s, [1, T]),
+                                     MLXRandom.normal([1, T, N, shape.patchWidth], key: MLXRandom.key(UInt64(i))), both] + names.map { p[$0]! })[0].item(Float.self))
+        }
+        var all = 0.0, n = 0.0
+        for (i, c) in checkClips.enumerated() { for l in levels { all += error(c.z, c.c, l, i); n += 1 } }
+        var right = 0.0, wrong = 0.0
+        for (i, c) in turnClips.enumerated() {
+            var w = c.c
+            for j in T - 4 ..< T { w[j].swapAt(65, 68); w[j].swapAt(37, 39); w[j][256] = -w[j][256] }
+            right += error(c.z, c.c, 1, i); wrong += error(c.z, w, 1, i)
+        }
+        return WorldMetrics(step: step, heldOut: all / max(1, n), controlUse: right > 0 ? wrong / right : 1, longPlay: [], liveliness: nil)
+    }
+
+    /// A side-by-side clip on held-out footage: the world starts from real pictures, then plays on its own with the recorded keys.
+    func preview(_ weights: Parameters, schedule: [Float], seconds: Double) throws {
+        let s = held ?? data!, want = min(s.longest, T + Int(seconds * d.picture.fps / 4))
+        guard want > T + 4, let c = s.clip(want) else { return }
+        let z = c.latents.asType(.float32).reshaped([want] + shape.latentShape), r = rows(c.controls)
+        let made = rollout(weights, context: z[0 ..< T], controls: r, count: want - T, schedule: schedule)
+        let real = decode(z), gen = decode(concatenated([z[0 ..< T], made], axis: 0))
+        let from = (T - 4) * 4
+        try PreviewWriter.write(real: real[from...], made: gen[from...], fps: d.picture.fps, aspect: data.aspect, step: step, to: job.package)
+        job.emit(.preview(step: step))
+    }
+
+    func rollout(_ weights: Parameters, context: MLXArray, controls: [[Float]], count: Int, schedule: [Float]) -> MLXArray {
+        let p = WaypointPlayer(weights: weights, schedule: schedule), n = context.dim(0)
+        for j in 0 ..< n { p.observe(context[j], control: controls[j]) }
+        let out = (0 ..< count).map { j -> MLXArray in let x = p.next(control: controls[n + j], schedule: schedule); eval(x); p.settle(); return x }
+        return stacked(out)
+    }
+    func decode(_ z: MLXArray) -> MLXArray {
+        codec.primeDecoder(z[0])
+        var out: [MLXArray] = []
+        for a in stride(from: 0, to: z.dim(0), by: 8) { let x = codec.decode(z[a ..< min(a + 8, z.dim(0))]); eval(x); out.append(x) }
+        return concatenated(out, axis: 0)
+    }
+}
+
+extension SeededRandom: RandomNumberGenerator { public mutating func next() -> UInt64 { bits() } }
