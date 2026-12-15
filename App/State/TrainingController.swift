@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import IOKit
 import Observation
@@ -183,9 +184,23 @@ final class TrainingController {
         message = ""
         worlds.refresh()
         syncActivity()
+        tellDock(ended: p)
         let waiting = onEnd; onEnd = []
         waiting.forEach { $0() }
     }
+
+    /// Training takes hours, so the Dock icon says how far it is, and asks for a look when it is over.
+    private func tellDock(ended: TrainingPhase? = nil) {
+        guard let app = NSApp, !LaunchMode.isSnapshot else { return }
+        switch ended {
+        case nil: app.dockTile.badgeLabel = live.map { "\(Int($0.fraction * 100))%" }
+        case .finished where !app.isActive: app.dockTile.badgeLabel = "Done"; app.requestUserAttention(.informationalRequest)
+        case .failed where !app.isActive: app.dockTile.badgeLabel = "!"; app.requestUserAttention(.informationalRequest)
+        default: app.dockTile.badgeLabel = nil
+        }
+    }
+    /// You came back to the app: "Done" has been seen.
+    func seen() { if !isActive { NSApp?.dockTile.badgeLabel = nil } }
 
     private func syncActivity() {
         let running = isActive && phase != .paused
@@ -376,6 +391,7 @@ final class TrainingController {
             if live?.stage != p.stage { recentPace = [] }
             if p.secondsPerStep.isFinite, p.secondsPerStep > 0 { recentPace.append(p.secondsPerStep); if recentPace.count > 20 { recentPace.removeFirst() } }
             live = p
+            tellDock()
             if shown { history.add(p) }
         case .validation(let v): if shown { history.add(v) }
         case .checkpoint: worlds.refresh()

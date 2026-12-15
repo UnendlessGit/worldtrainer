@@ -52,7 +52,7 @@ final class AppModel {
         training.playIsOpen = { [weak player] in player?.isActive == true }
         selectedWorldID = worlds.worlds.first?.id
         NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.refreshAll() }
+            MainActor.assumeIsolated { self?.refreshAll(); self?.training.seen() }
         }
         ShortcutMonitor.shared.start(self)
     }
