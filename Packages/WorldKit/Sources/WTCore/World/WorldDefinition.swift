@@ -141,3 +141,21 @@ public struct WorldDefinition: Codable, Hashable, Sendable, Identifiable {
     /// Seconds of game one training clip covers.
     public var clipSeconds: Double { engine == .waypoint ? 64 / picture.fps : Double(scratch.context) / picture.fps }
 }
+
+/// Which recordings a world is tested on and never learns from. Depends only on each recording's
+/// id, so a recording never changes sides when others are added.
+public enum HeldOut {
+    /// A fixed number in 0 ..< 1 for every recording.
+    public static func place(_ id: UUID) -> Double {
+        var h: UInt64 = 14695981039346656037
+        for b in id.uuidString.utf8 { h = (h ^ UInt64(b)) &* 1099511628211 }
+        return Double(h % 10000) / 10000
+    }
+    /// At least one is held out when there are three or more, and never more than half.
+    public static func split<T>(_ items: [T], id: (T) -> UUID, share: Double) -> (train: [T], heldOut: [T]) {
+        guard items.count >= 3 else { return (items, []) }
+        let p = items.map { place(id($0)) }, order = items.indices.sorted { p[$0] < p[$1] }
+        let n = min(items.count / 2, max(1, p.filter { $0 < share }.count)), held = Set(order.prefix(n))
+        return (items.indices.filter { !held.contains($0) }.map { items[$0] }, items.indices.filter(held.contains).map { items[$0] })
+    }
+}

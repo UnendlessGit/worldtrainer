@@ -56,6 +56,14 @@ struct ControlTests {
         #expect(r.id == d.id && r.folders == d.folders && r.picture == d.picture && r.training == d.training)
         #expect(p.checkpoints().isEmpty && p.playCheckpoint(r) == nil)
     }
+    @Test func heldOutRecordingsNeverChangeSides() {
+        let ids = (0 ..< 400).map { _ in UUID() }, few = HeldOut.split(Array(ids.prefix(200)), id: { $0 }, share: 0.05), all = HeldOut.split(ids, id: { $0 }, share: 0.05)
+        #expect(Set(few.heldOut).isSubset(of: Set(all.heldOut)) && all.heldOut.count > 5 && all.heldOut.count < 45)
+        #expect(all.train.count + all.heldOut.count == 400)
+        #expect(HeldOut.split(Array(ids.prefix(3)), id: { $0 }, share: 0).heldOut.count == 1)
+        #expect(HeldOut.split(Array(ids.prefix(2)), id: { $0 }, share: 0.5).heldOut.isEmpty)
+        #expect(HeldOut.split(Array(ids.prefix(4)), id: { $0 }, share: 1).train.count == 2)
+    }
     @Test func pictureSettingsChangeTheCache() {
         var a = PictureSettings(), b = a
         #expect(a.cacheKey == b.cacheKey)

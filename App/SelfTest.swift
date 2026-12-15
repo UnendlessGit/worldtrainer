@@ -22,6 +22,7 @@ enum SelfTest {
         try? await Task.sleep(for: .seconds(0.5))
         let focus = NSApp.windows.first { $0.isVisible && $0.styleMask.contains(.titled) }?.firstResponder
         check(!(focus is NSTextView), "no text field takes the keyboard at launch (\(focus.map { String(describing: type(of: $0)) } ?? "none"))")
+        await windowSizes(app)
         split()
         history()
         await logReader()
@@ -32,6 +33,23 @@ enum SelfTest {
         mouse()
         print(failures == 0 ? "all passed" : "\(failures) failed")
         exit(failures == 0 ? 0 : 1)
+    }
+
+    /// Tabs changing while the window is small and being resized: SwiftUI once resized the window in the
+    /// middle of such a layout, and AppKit threw.
+    @MainActor private static func windowSizes(_ app: AppModel) async {
+        guard let w = NSApp.windows.first(where: { $0.isVisible && $0.styleMask.contains(.titled) }) else { check(false, "the window is open"); return }
+        let before = w.frame, tab = app.tab
+        check(w.minSize.width >= 1100 && w.minSize.height >= 720, "the window keeps its smallest size (\(Int(w.minSize.width)) × \(Int(w.minSize.height)))")
+        for i in 0 ..< 60 {
+            app.tab = AppTab.allCases[i % AppTab.allCases.count]
+            let small = i % 3 != 0
+            w.setFrame(NSRect(x: before.minX, y: before.minY, width: small ? w.minSize.width : 1400, height: small ? w.minSize.height : 900), display: true, animate: i % 5 == 0)
+            try? await Task.sleep(for: .milliseconds(i % 4 == 0 ? 60 : 8))
+        }
+        check(w.frame.width >= 1100, "resizing and changing tabs together is safe")
+        app.tab = tab
+        w.setFrame(before, display: true)
     }
 
     /// `--selftest-play <world name> --worlds-root <scratch> --out <scratch>`: plays a world for real in the

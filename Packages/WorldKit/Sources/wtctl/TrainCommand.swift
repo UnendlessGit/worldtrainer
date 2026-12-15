@@ -8,14 +8,10 @@ enum TrainCommand {
         let package = WorldPackage(url: URL(fileURLWithPath: world)), d = try package.read(), p = AppPaths.standard
         let fs = LibraryFileSystem(root: URL(fileURLWithPath: library))
         let recs = d.folders.flatMap { fs.recordings(in: $0.isEmpty ? fs.root : fs.root.appendingPathComponent($0), recursive: false) }.filter { !d.leftOut.contains($0.meta.id) }
-        // the same split the app makes: a stable hash of the recording's id
-        func share(_ id: UUID) -> Double { var h: UInt64 = 14695981039346656037; for b in id.uuidString.utf8 { h = (h ^ UInt64(b)) &* 1099511628211 }; return Double(h % 10000) / 10000 }
-        var held = recs.filter { share($0.meta.id) < d.training.validationShare }
-        if held.isEmpty, recs.count >= 3 { held = [recs.min { share($0.meta.id) < share($1.meta.id) }!] }
-        let ids = Set(held.map(\.url))
-        let r = WorldTrainingRequest(world: package.url, trainRecordings: recs.map(\.url).filter { !ids.contains($0) }, heldOutRecordings: held.map(\.url),
+        let split = HeldOut.split(recs, id: { $0.meta.id }, share: d.training.validationShare)
+        let r = WorldTrainingRequest(world: package.url, trainRecordings: split.train.map(\.url), heldOutRecordings: split.heldOut.map(\.url),
                                      cacheRoot: cache.map { URL(fileURLWithPath: $0) } ?? p.cacheRoot, pretrainedRoot: pretrained.map { URL(fileURLWithPath: $0) } ?? p.pretrainedRoot)
-        print("\(r.trainRecordings.count) recordings to learn from, \(held.count) held out")
+        print("\(r.trainRecordings.count) recordings to learn from, \(split.heldOut.count) held out")
         let control = TrainingControl()
         signal(SIGINT, SIG_IGN)
         let s = DispatchSource.makeSignalSource(signal: SIGINT, queue: .global()); s.setEventHandler { print("stopping…"); control.stop() }; s.resume()

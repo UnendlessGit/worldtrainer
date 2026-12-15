@@ -10,10 +10,11 @@ struct RootView: View {
     private var hidesBar: Bool { immersed && !app.player.isPaused }
 
     var body: some View {
-        // The content sits in an overlay, so nothing inside ever changes the window's smallest size:
-        // when it did, SwiftUI resized the window in the middle of a layout, which AppKit can throw on.
+        // SwiftUI may resize a window in the middle of a layout when its content's smallest size
+        // changes (the toolbar appearing is enough), and AppKit can throw on that. So SwiftUI is told
+        // any size will do, and the window's real smallest size is set in AppKit (`WindowStyler`).
         Color.clear
-            .frame(minWidth: 1100, maxWidth: .infinity, minHeight: 720, maxHeight: .infinity)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
             .overlay { content }
             .preferredColorScheme(.dark)
             .sheet(item: $app.newWorld) { NewWorldSheet(app: app, request: $0) }
@@ -179,8 +180,25 @@ struct WindowStyler: NSViewRepresentable {
     func updateNSView(_ v: NSView, context: Context) {}
 
     final class Probe: NSView {
+        static let smallest = NSSize(width: 1100, height: 772)
         private var observers: [NSObjectProtocol] = []
+        private var minimum: NSKeyValueObservation?
         override var acceptsFirstResponder: Bool { true }
+
+        /// Keeps the window at least `smallest`, also after SwiftUI sets its own limit.
+        private func limit(_ w: NSWindow) {
+            minimum = w.observe(\.contentMinSize, options: [.initial, .new]) { w, _ in
+                MainActor.assumeIsolated { if w.minSize.width < Self.smallest.width || w.minSize.height < Self.smallest.height { w.minSize = Self.smallest } }
+            }
+            // a window remembered smaller than that, after this layout is over
+            DispatchQueue.main.async {
+                guard !w.styleMask.contains(.fullScreen), w.frame.width < Self.smallest.width || w.frame.height < Self.smallest.height else { return }
+                var f = w.frame
+                f.origin.y -= max(0, Self.smallest.height - f.height)
+                f.size = NSSize(width: max(f.width, Self.smallest.width), height: max(f.height, Self.smallest.height))
+                w.setFrame(f, display: true)
+            }
+        }
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
@@ -189,6 +207,7 @@ struct WindowStyler: NSViewRepresentable {
             w.titlebarAppearsTransparent = true
             w.titlebarSeparatorStyle = .none
             w.appearance = NSAppearance(named: .darkAqua)
+            limit(w)
             // Without this the first text field (the Library's search) takes the keyboard at launch, and
             // macOS hangs its one-time-code popover on it.
             w.initialFirstResponder = self

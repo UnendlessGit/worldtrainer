@@ -214,22 +214,7 @@ final class TrainingController {
     /// Which recordings are held out. Decided by each recording's id alone, so adding more recordings
     /// (or training again) never moves one from one side to the other. With three or more, at least
     /// one is always held out.
-    nonisolated static func split<T>(_ items: [T], id: (T) -> UUID, share: Double) -> (train: [T], heldOut: [T]) {
-        guard items.count >= 3 else { return (items, []) }
-        let scored = items.map { ($0, place(id($0))) }
-        var held = Set(scored.indices.filter { scored[$0].1 < share })
-        if held.isEmpty { held = [scored.indices.min { scored[$0].1 < scored[$1].1 }!] }
-        if held.count > items.count / 2 { held = Set(held.sorted { scored[$0].1 < scored[$1].1 }.prefix(items.count / 2)) }
-        return (scored.indices.filter { !held.contains($0) }.map { items[$0] }, scored.indices.filter(held.contains).map { items[$0] })
-    }
-
-    /// 0..<1 from a recording's id (FNV-1a, so it is the same on every Mac and in every version).
-    nonisolated static func place(_ id: UUID) -> Double {
-        var h: UInt64 = 14695981039346656037
-        withUnsafeBytes(of: id.uuid) { for b in $0 { h = (h ^ UInt64(b)) &* 1099511628211 } }
-        h ^= h >> 32
-        return Double(h >> 11) / Double(1 << 53)
-    }
+    nonisolated static func split<T>(_ items: [T], id: (T) -> UUID, share: Double) -> (train: [T], heldOut: [T]) { HeldOut.split(items, id: id, share: share) }
 
     /// What a run of this world would do now.
     func plan(_ d: WorldDefinition) -> RunPlan {
