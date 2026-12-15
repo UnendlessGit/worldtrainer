@@ -223,7 +223,7 @@ public final class PlaySession: @unchecked Sendable {
             let each = late || took > period ? max(took, period) : period
             rate = rate == 0 ? Double(n) / each : rate * 0.85 + Double(n) / each * 0.15
             stats.fps = rate; stats.speed = min(1, rate / d.picture.fps); stats.chunkMilliseconds = took * 1000
-            stats.delayMilliseconds = (at - t0) * 1000; stats.playedSeconds = Double(drawer.position - origin) * period
+            stats.delayMilliseconds = (at - t0 + max(period, took) / 2) * 1000; stats.playedSeconds = Double(drawer.position - origin) * period
             if now() - lastStats > 0.25 { lastStats = now(); let s = stats; DispatchQueue.main.async { [weak self] in self?.onStats?(s) } }
         }
         if isRecording { let g = DispatchGroup(); g.enter(); Task { _ = try? await self.stopRecording(); g.leave() }; g.wait() }

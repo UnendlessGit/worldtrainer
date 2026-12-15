@@ -28,7 +28,8 @@ public struct PlayStats: Hashable, Sendable {
     /// 1 = the world runs at real speed; below 1 it plays in slow motion.
     public var speed = 1.0
     public var chunkMilliseconds = 0.0
-    /// From a key press to the first picture that can show it.
+    /// From a key press to the first picture that can show it, on average: the wait for the next
+    /// chunk to begin (half a chunk) plus the time it takes to draw.
     public var delayMilliseconds = 0.0
     public var playedSeconds = 0.0
     public init() {}
