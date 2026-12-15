@@ -81,18 +81,24 @@ public final class PlayInput: @unchecked Sendable {
     /// Points, y down.
     public func moveMouse(dx x: Double, dy y: Double) { lock.withLock { dx += x; dy += y }; send(.mouseMove, dx: x, dy: y) }
     public func scroll(lines: Double) { lock.withLock { scroll += lines }; send(.scroll, dy: lines) }
-    /// Lets go of everything (the window lost focus, or play paused).
-    public func releaseAll() { lock.withLock { held = [:]; tapped = [:]; dx = 0; dy = 0; scroll = 0 } }
+    /// Lets go of everything (the window lost focus, or play paused). A recording gets the releases too,
+    /// or it would hold those keys until their next press.
+    public func releaseAll() {
+        let down: [Int] = lock.withLock { let d = held.keys.sorted(); held = [:]; tapped = [:]; dx = 0; dy = 0; scroll = 0; return d }
+        let now = Int64(HostClock.now())
+        for b in down { if let e = Self.event(b, down: false, at: now) { onEvent?(e) } }
+    }
     /// Buttons down right now (virtual-key codes), for the on-screen keys.
     public var heldButtons: Set<Int> { lock.withLock { Set(held.keys) } }
 
     /// Everything down right now, as events at time 0 (for a recording that starts mid-press).
     var heldEvents: [InputEventRecord] {
-        heldButtons.sorted().compactMap { b in
-            if let n = ControlMap.mouseButton.first(where: { $0.value == b })?.key { return InputEventRecord(timeNs: 0, kind: .buttonDown, code: n) }
-            guard let k = ControlMap.keyID[b].flatMap({ KeyCatalog.info($0) }) else { return nil }
-            return k.category == .modifier ? InputEventRecord(timeNs: 0, kind: .flagsChanged, flags: 2, code: k.keyCode) : InputEventRecord(timeNs: 0, kind: .keyDown, code: k.keyCode)
-        }
+        heldButtons.sorted().compactMap { Self.event($0, down: true, at: 0) }
+    }
+    private static func event(_ b: Int, down: Bool, at t: Int64) -> InputEventRecord? {
+        if let n = ControlMap.mouseButton.first(where: { $0.value == b })?.key { return InputEventRecord(timeNs: t, kind: down ? .buttonDown : .buttonUp, code: n) }
+        guard let k = ControlMap.keyID[b].flatMap({ KeyCatalog.info($0) }) else { return nil }
+        return k.category == .modifier ? InputEventRecord(timeNs: t, kind: .flagsChanged, flags: down ? 2 : 0, code: k.keyCode) : InputEventRecord(timeNs: t, kind: down ? .keyDown : .keyUp, code: k.keyCode)
     }
 
     /// Controls for the next chunk. A button that is down counts as held for all of it, so the world

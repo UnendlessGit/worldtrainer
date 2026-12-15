@@ -149,7 +149,7 @@ struct CompareCard: View {
     var body: some View {
         let p = app.player
         if let r = p.startedRecording {
-            let trained = !p.heldOut.contains(r.url)
+            let trained = p.learned.contains(r.url)
             HStack(alignment: .top, spacing: 14) {
                 ZStack {
                     Circle().fill(Theme.accent.opacity(0.16)).frame(width: 40, height: 40)

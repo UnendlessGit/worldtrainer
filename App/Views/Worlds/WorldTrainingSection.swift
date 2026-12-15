@@ -33,9 +33,9 @@ struct WorldTrainingSection: View {
                 }
                 Rows(title: "Checks and checkpoints", footer: "The world is checked on recordings it never learned from. The one that does best is always kept, and Play uses it.") {
                     slider("Recordings held out", $def.training.validationShare, 0.01 ... 0.3, 0.01, percent,
-                           set.heldOut.isEmpty ? "Needs at least three recordings." : "\(set.heldOut.count) of \((set.train.count + set.heldOut.count).formatted()) now. They never change sides when you add more.")
+                           set.heldOut.isEmpty ? "Needs at least three recordings." : "\(set.heldOut.count) of \((set.train.count + set.heldOut.count).formatted()) now. Which ones depends on the recording, not on how many there are.")
                     Row(title: "Check every", detail: def.training.selfPlayShare > 0 ? "Every \(max(25, def.training.validateEvery * 2 / 5)) while practising long play, whose steps take longer." : nil) { NumberStepper(value: $def.training.validateEvery, range: 50 ... 5000, step: 50, format: { "\($0) steps" }) }
-                    Row(title: "Preview video every") { NumberStepper(value: $def.training.previewEvery, range: 50 ... 10000, step: 50, format: { "\($0) steps" }) }
+                    Row(title: "Preview video every", detail: def.training.selfPlayShare > 0 ? "Every \(max(25, def.training.previewEvery / 5)) while practising long play." : nil) { NumberStepper(value: $def.training.previewEvery, range: 50 ... 10000, step: 50, format: { "\($0) steps" }) }
                     Row(title: "Checkpoints to keep", detail: "Besides the best one.") { NumberStepper(value: $def.training.keepCheckpoints, range: 1 ... 20) }
                 }
             }

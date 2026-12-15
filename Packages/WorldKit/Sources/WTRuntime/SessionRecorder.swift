@@ -18,6 +18,10 @@ final class SessionRecorder {
     private let lock = NSLock()
     private var thumbnail: CGImage?
     private var meta: RecordingMeta
+    /// Something is wrong and recording should end now: what to tell the player. Comes at most once.
+    var onTrouble: ((String) -> Void)?
+    private var troubled = false
+    private static let leastSpace: Int64 = 500 << 20
 
     init(kind: PlayRecordingKind, folder: URL, name: String, fps: Double, width: Int, height: Int, worldName: String, appVersion: String, held: [InputEventRecord]) throws {
         self.kind = kind; self.fps = fps; self.width = width; self.height = height
@@ -71,13 +75,24 @@ final class SessionRecorder {
         lock.unlock()
         queue.async { [self] in
             let deadline = Date().addingTimeInterval(1)
-            while !input.isReadyForMoreMediaData, Date() < deadline { usleep(2000) }
-            if input.isReadyForMoreMediaData { adaptor.append(pb, withPresentationTime: CMTime(value: CMTimeValue(Double(k) / fps * 60000), timescale: 60000)) }
+            while !input.isReadyForMoreMediaData, writer.status == .writing, Date() < deadline { usleep(2000) }
+            if writer.status != .writing { trouble("The recording stopped working: \(writer.error?.localizedDescription ?? "the video couldn't be written").") }
+            else if k % 80 == 0, let free = try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]).volumeAvailableCapacityForImportantUsage, free > 0, free < Self.leastSpace {
+                trouble("The disk is almost full, so recording stopped.")
+            }
+            if input.isReadyForMoreMediaData, writer.status == .writing { adaptor.append(pb, withPresentationTime: CMTime(value: CMTimeValue(Double(k) / fps * 60000), timescale: 60000)) }
             if thumbnail == nil, Double(k) > fps / 2 { thumbnail = Self.image(pb, maxWidth: 480) }
         }
     }
 
+    private func trouble(_ m: String) { if !troubled { troubled = true; onTrouble?(m) } }
+
+    /// Nothing half-written stays behind when it can't be saved.
     func finish() async throws -> URL {
+        do { return try await save() } catch { try? FileManager.default.removeItem(at: url); throw error }
+    }
+
+    private func save() async throws -> URL {
         await withCheckedContinuation { c in queue.async { c.resume() } }
         input.markAsFinished()
         await writer.finishWriting()

@@ -457,6 +457,15 @@ enum SelfTest {
         check(s.using(folder: "Car").count == 2, "worlds are found by their folder")
         let order = s.worlds.map(\.id); s.move(order[0], to: order[2])
         check(WorldStore(root: root).worlds.map(\.id) == s.worlds.map(\.id) && s.worlds.map(\.id) != order, "the order of the list is kept")
+        // Finder's Duplicate keeps the id, and its name sorts before the original's.
+        let original = s.entry(a.id)!, twin = root.appendingPathComponent(original.url.deletingPathExtension().lastPathComponent + " copy of mine.wtworld")
+        try! FileManager.default.copyItem(at: original.url, to: twin)
+        let fresh = WorldStore(root: root)
+        s.refresh()
+        for t in [s, fresh] {
+            check(t.entry(a.id)?.url.lastPathComponent == original.url.lastPathComponent, "a copy made in Finder never takes its original's place")
+        }
+        check(s.worlds.count == order.count + 1 && Set(s.worlds.map(\.id)).count == s.worlds.count, "it becomes a world of its own")
     }
 
     /// `--selftest-train <world name> --worlds-root <scratch>`: a short real run in the engine, with pause,

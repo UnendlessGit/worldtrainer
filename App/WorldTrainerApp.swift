@@ -98,7 +98,7 @@ struct AppCommands: Commands {
             ForEach(PlayCommand.allCases) { c in
                 Button(title(c, p)) { if c == .startStop { app.tab = .play }; p.perform(c) }
                     .keyboardShortcut(st[keyPath: c.path].menuShortcut)
-                    .disabled(c == .startStop ? !p.isActive && p.blocked != nil : !(p.isPlaying || p.isPaused))
+                    .disabled(c == .startStop ? !p.isActive && p.blocked != nil : !(p.isPlaying || p.isPaused) || !(app.tab == .play || p.inWindow))
                 if c == .pause || c == .rewind { Divider() }
             }
         }

@@ -85,4 +85,26 @@ struct EngineTests {
         #expect(i.read(spanSeconds: 0.25, sensitivity: 1).buttons[87] == 0)
         i.releaseAll(); #expect(i.heldButtons.isEmpty)
     }
+    /// A recording of your play must never hold a key you let go of behind a shortcut.
+    @Test func lettingGoReachesTheRecording() {
+        let i = PlayInput()
+        var events: [InputEventRecord] = []
+        i.onEvent = { events.append($0) }
+        i.key(13, down: true); i.modifier(0x38, down: true); i.button(0, down: true)
+        i.releaseAll(); i.releaseAll()
+        #expect(events.count == 6)
+        #expect(events.contains { $0.kind == .keyUp && $0.code == 13 } && events.contains { $0.kind == .buttonUp && $0.code == 0 })
+        #expect(events.contains { $0.kind == .flagsChanged && $0.code == 0x38 && $0.flags & 2 == 0 })
+    }
+    /// Parts marked as left out after a recording was prepared are left out too, and footage with nothing left is refused, not a crash.
+    @Test func leftOutPartsAreReadLive() throws {
+        let u = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".wtl"), n = 40, size = 32 * 16 * 32
+        defer { try? FileManager.default.removeItem(at: u) }
+        try LatentFile.write(u, latents: Data(count: n * size * 2), size: size, controls: (0 ..< n).map { _ in ControlVector() }, motion: [Float](repeating: 1, count: n),
+                             leftOut: [Bool](repeating: false, count: n), aspect: 1.6)
+        #expect(ClipSampler([try LatentFile(u)], seed: 1).longest == n)
+        let half = ClipSampler([try LatentFile(u, leftOut: { n in (0 ..< n).map { $0 >= 10 } })], seed: 1)
+        #expect(half.longest == 10 && half.clip(11) == nil)
+        for _ in 0 ..< 50 { #expect(half.clip(8)!.start <= 2) }
+    }
 }

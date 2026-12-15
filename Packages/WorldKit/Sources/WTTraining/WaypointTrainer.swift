@@ -36,6 +36,7 @@ final class WaypointTrainer {
     /// Steps over the world's whole life, and where this run began.
     var step = 0, runStart = 0, total = 0
     var secondsPerStep = 0.0, losses: [Float] = []
+    let started = Date()
     /// Chunks learned from in this run.
     var chunksSeen = 0.0
 
@@ -92,7 +93,7 @@ final class WaypointTrainer {
     // MARK: Checkpoints
 
     func load() throws {
-        let last = job.package.checkpoints().filter { job.request.resumeFrom == nil || $0.name == job.request.resumeFrom }.max { ($0.step, $0.isBest ? 0 : 1) < ($1.step, $1.isBest ? 0 : 1) }
+        let last = job.package.checkpoints().filter { job.request.resumeFrom == nil || $0.name == job.request.resumeFrom }.max { ($0.date, $0.isBest ? 0 : 1) < ($1.date, $1.isBest ? 0 : 1) }
         if let last {
             step = last.step
             let dir = job.package.checkpoint(last.name)
@@ -124,7 +125,8 @@ final class WaypointTrainer {
     }
 
     /// `critic`: what else the next run needs. `moments`: the optimizers' state, big, so only the newest checkpoint keeps it.
-    func save(_ name: String, score: Double?, critic: Parameters = [:], moments: Parameters = [:]) throws {
+    @discardableResult
+    func save(_ name: String, score: Double?, critic: Parameters = [:], moments: Parameters = [:]) throws -> CheckpointInfo {
         job.emit(.phase(.saving, ""))
         let fm = FileManager.default, dir = job.package.checkpoint(name), tmp = job.package.checkpoint("." + name + ".partial")
         try? fm.removeItem(at: tmp)
@@ -144,11 +146,13 @@ final class WaypointTrainer {
         let info = CheckpointInfo(name: name, step: step, heldOut: score, playable: tunes ? !player.isEmpty : nil)
         try job.package.writeInfo(info)
         job.emit(.checkpoint(info))
-        // Keep the newest few, and always the best one and the one the user picked for Play.
+        // Keep the newest few (by date: going on from an older checkpoint makes lower steps newer), and
+        // always the best one and the one the user picked for Play.
         let chosen = (try? job.package.read())?.playsCheckpoint
-        for c in job.package.checkpoints().filter({ !$0.isBest && $0.name != chosen }).sorted(by: { $0.step > $1.step }).dropFirst(max(1, d.training.keepCheckpoints)) {
+        for c in job.package.checkpoints().filter({ !$0.isBest && $0.name != chosen }).sorted(by: { $0.date > $1.date }).dropFirst(max(1, d.training.keepCheckpoints)) {
             try? fm.removeItem(at: job.package.checkpoint(c.name))
         }
+        return info
     }
 
     // MARK: Stage 1 - the teacher
@@ -234,18 +238,22 @@ final class WaypointTrainer {
                 if timed >= 100 { clock = Date(); timed = 0 }
                 progress(rate: rate)
             }
-            if k % d.training.validateEvery == 0 || k == steps {
+            let checks = k % d.training.validateEvery == 0 || k == steps, shows = k % d.training.previewEvery == 0 || k == steps
+            if checks || shows {
+                // Saved first, so stopping during a check loses nothing.
+                if checks { try save("step-\(step)", score: nil, moments: teacherAdam.state(prefix: "teacher-adam.")) }
                 job.emit(.phase(.validating, ""))
-                let m = check(teacherAverage.values)
-                job.emit(.validation(m))
-                if k % d.training.previewEvery == 0 || k == steps { try preview(playable(teacherAverage.values), schedule: (0 ... 16).map { 1 - Float($0) / 16 }, seconds: 6) }
-                try save("step-\(step)", score: nil, moments: teacherAdam.state(prefix: "teacher-adam."))
+                if checks, let m = check(teacherAverage.values) { job.emit(.validation(m)) }
+                if shows, !job.control.isStopped { try preview(playable(teacherAverage.values), schedule: (0 ... 16).map { 1 - Float($0) / 16 }, seconds: 6) }
                 job.emit(.phase(.training, ""))
                 clock = Date(); timed = 0
             }
         }
-        if job.control.isStopped, step > first + begin { try save("step-\(step)", score: nil, moments: teacherAdam.state(prefix: "teacher-adam.")) }
+        if job.control.isStopped, step > first + begin, !isSaved { try save("step-\(step)", score: nil, moments: teacherAdam.state(prefix: "teacher-adam.")) }
     }
+
+    /// This very step is already in a checkpoint.
+    var isSaved: Bool { job.package.checkpoints().contains { $0.name == "step-\(step)" && $0.step == step && $0.date > started } }
 
     func progress(rate: Double, phase: TrainingPhase = .training) {
         let recent = losses.suffix(50)
@@ -283,8 +291,11 @@ final class WaypointTrainer {
         }
     }
 
-    /// Next-chunk error on held-out clips, and how much worse it gets when left and right are swapped.
-    func check(_ p: Parameters) -> WorldMetrics {
+    /// Pausing waits here too, and stopping ends a check at once.
+    var goesOn: Bool { job.control.wait(); return !job.control.isStopped }
+
+    /// Next-chunk error on held-out clips, and how much worse it gets when left and right are swapped. nil = stopped.
+    func check(_ p: Parameters) -> WorldMetrics? {
         pickClips()
         let names = teacher.keys.sorted(), m = masks(Array(0 ..< T)), both = stacked([m.local, m.global])
         func error(_ z: MLXArray, _ c: [[Float]], _ level: Float, _ i: Int) -> Double {
@@ -293,19 +304,22 @@ final class WaypointTrainer {
                                      MLXRandom.normal([1, T, N, shape.patchWidth], key: MLXRandom.key(UInt64(i))), both] + names.map { p[$0]! })[0].item(Float.self))
         }
         var all = 0.0, n = 0.0
-        for (i, c) in checkClips.enumerated() { for l in levels { all += error(c.z, c.c, l, i); n += 1 } }
+        for (i, c) in checkClips.enumerated() where goesOn { for l in levels { all += error(c.z, c.c, l, i); n += 1 } }
         var right = 0.0, wrong = 0.0
-        for (i, c) in turnClips.enumerated() {
+        for (i, c) in turnClips.enumerated() where goesOn {
             var w = c.c
             for j in T - 16 / shape.framesPerChunk ..< T { w[j].swapAt(65, 68); w[j].swapAt(37, 39); w[j][256] = -w[j][256] }
             right += error(c.z, c.c, 1, i); wrong += error(c.z, w, 1, i)
         }
+        guard goesOn else { return nil }
         return WorldMetrics(step: step, heldOut: all / max(1, n), controlUse: right > 0 ? wrong / right : 1, longPlay: [], liveliness: nil, phase: .training)
     }
 
     /// A side-by-side clip on held-out footage: the world starts from real pictures, then plays on its own with the recorded keys.
-    func preview(_ weights: Parameters, schedule: [Float], seconds: Double) throws {
+    /// `moment` picks the same one every time, for comparing; otherwise it is a new one each time.
+    func preview(_ weights: Parameters, schedule: [Float], seconds: Double, moment: UInt64? = nil) throws {
         let s = held ?? data!, want = min(s.longest, T + Int(seconds / span))
+        if let moment { s.reseed(moment); MLXRandom.seed(moment) }
         guard want > T + 4, let c = s.clip(want) else { return }
         let z = c.latents.asType(.float32).reshaped([want] + shape.latentShape), r = rows(c.controls)
         let made = rollout(weights, context: z[0 ..< T], controls: r, count: want - T, schedule: schedule)

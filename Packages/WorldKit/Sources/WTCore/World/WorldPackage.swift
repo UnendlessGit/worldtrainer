@@ -32,6 +32,9 @@ public struct WorldPreview: Hashable, Sendable, Identifiable {
 /// - `training-log.jsonl`              ``WorldLogLine`` per update
 /// - `previews/<step>.mp4`, `.jpg`     side-by-side clips made while training
 /// - `moments/<id>/`                   saved moments you can play from
+/// - `recordings.json`                 which recordings it learned from and was tested on
+/// - `run.json`                        the plan of a run that isn't finished
+/// - `training.lock`                   locked while something trains this world
 public struct WorldPackage: Hashable, Sendable {
     public static let fileExtension = "wtworld"
     public static let best = "best"
@@ -64,9 +67,10 @@ public struct WorldPackage: Hashable, Sendable {
             guard FileManager.default.fileExists(atPath: d.appendingPathComponent("weights.safetensors").path),
                   let data = try? Data(contentsOf: d.appendingPathComponent("info.json")) else { return nil }
             return try? Self.decoder.decode(CheckpointInfo.self, from: data)
-        }.sorted { $0.isBest != $1.isBest ? $0.isBest : $0.step > $1.step }
+        }.sorted { $0.isBest != $1.isBest ? $0.isBest : ($0.date, $0.step) > ($1.date, $1.step) }
     }
-    public func writeInfo(_ i: CheckpointInfo) throws { try Self.encoder.encode(i).write(to: checkpoint(i.name).appendingPathComponent("info.json"), options: .atomic) }
+    public func writeInfo(_ i: CheckpointInfo) throws { try Self.write(i, to: checkpoint(i.name)) }
+    public static func write(_ i: CheckpointInfo, to folder: URL) throws { try encoder.encode(i).write(to: folder.appendingPathComponent("info.json"), options: .atomic) }
 
     /// The checkpoint Play and new runs use: the chosen one, else the best, else the newest.
     public func playCheckpoint(_ d: WorldDefinition) -> CheckpointInfo? {
@@ -79,6 +83,21 @@ public struct WorldPackage: Hashable, Sendable {
         return files.filter { $0.pathExtension == "mp4" }.compactMap { f in
             Int(f.deletingPathExtension().lastPathComponent).map { WorldPreview(step: $0, video: f, image: f.deletingPathExtension().appendingPathExtension("jpg")) }
         }.sorted { $0.step > $1.step }
+    }
+
+    /// Which recordings this world has learned from, and which it was only ever tested on (written when training starts).
+    public struct Seen: Codable, Sendable {
+        public var learned: Set<UUID> = [], heldOut: Set<UUID> = []
+        public init() {}
+    }
+    public var seenURL: URL { url.appendingPathComponent("recordings.json") }
+    public func seen() -> Seen? { (try? Data(contentsOf: seenURL)).flatMap { try? JSONDecoder().decode(Seen.self, from: $0) } }
+    /// Adds a run's recordings. One that was ever learned from never counts as held out again.
+    public func remember(learned: [UUID], heldOut: [UUID]) {
+        var s = seen() ?? Seen()
+        s.learned.formUnion(learned)
+        s.heldOut = s.heldOut.union(heldOut).subtracting(s.learned)
+        try? JSONEncoder().encode(s).write(to: seenURL, options: .atomic)
     }
 
     public func log() -> [WorldLogLine] {

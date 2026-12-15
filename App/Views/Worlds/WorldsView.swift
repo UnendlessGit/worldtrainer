@@ -80,6 +80,7 @@ struct WorldsView: View {
 
     private func subtitle(_ w: WorldEntry) -> String {
         if app.training.isTraining(w.id) { return app.training.phase == .paused ? "Training paused" : "Training now" }
+        if app.training.isTrainedElsewhere(w.id) { return "Training in another process" }
         if let b = w.best { return "\(w.trainedSteps.formatted()) steps · best \(b.step.formatted())" }
         if w.isTrained { return "\(w.trainedSteps.formatted()) steps trained" }
         if let s = w.definition.startFrom { return "From \(app.worlds.entry(s.worldID)?.name ?? "a missing world") · not trained" }
@@ -89,7 +90,7 @@ struct WorldsView: View {
 
 extension AppModel {
     /// Training or playing: the world's files are in use.
-    func isBusy(_ w: WorldEntry) -> Bool { training.isTraining(w.id) || player.playing?.id == w.id || (training.trainedElsewhere && training.shownWorldID == w.id) }
+    func isBusy(_ w: WorldEntry) -> Bool { training.isTraining(w.id) || player.playing?.id == w.id || training.isTrainedElsewhere(w.id) }
 }
 
 extension View {

@@ -69,6 +69,8 @@ final class PlayController {
     @ObservationIgnored private var activity: NSObjectProtocol?
     @ObservationIgnored private var recordWhenPlaying = false
     @ObservationIgnored private var pausedTraining = false
+    /// Play is on screen (set by the app model).
+    @ObservationIgnored var isSeen: () -> Bool = { true }
 
     init(settings: AppSettings, worlds: WorldStore, library: LibraryStore, training: TrainingController, downloads: DownloadCenter) {
         self.settings = settings; self.worlds = worlds; self.library = library; self.training = training; self.downloads = downloads
@@ -117,10 +119,12 @@ final class PlayController {
 
     /// New random moments from the world's recordings (real play only, never left-out parts).
     func shuffle() {
-        guard let w = world else { suggestions = []; heldOut = []; return }
+        guard let w = world else { suggestions = []; heldOut = []; learned = []; return }
         let recs = library.recordings(for: w.definition).filter { $0.meta.duration > 3 }
         let id = w.id
-        heldOut = Set(training.data(for: w.definition).heldOut.map(\.url))
+        // What training really used; worlds trained before that was written down go by today's settings.
+        if let seen = w.package.seen() { heldOut = Set(recs.filter { seen.heldOut.contains($0.meta.id) }.map(\.url)); learned = Set(recs.filter { seen.learned.contains($0.meta.id) }.map(\.url)) }
+        else { let d = training.data(for: w.definition); heldOut = Set(d.heldOut.map(\.url)); learned = Set(d.train.map(\.url)) }
         guard !recs.isEmpty else { suggestions = []; return }
         // Longer recordings come up more often: every second of footage is as likely as any other.
         func pick(_ n: Int, _ recs: [LibraryRecording]) -> [(LibraryRecording, Double)] {
@@ -128,20 +132,20 @@ final class PlayController {
             guard total > 0 else { return [] }
             return (0 ..< n).compactMap { _ in
                 var t = Double.random(in: 0 ..< total)
-                for r in recs { if t < r.meta.duration { return (r, min(max(0.5, t), max(0.5, r.meta.duration - 2))) }; t -= r.meta.duration }
+                for r in recs { if t < r.meta.duration { return (r, min(max(Self.earliest, t), max(Self.earliest, r.meta.duration - 2))) }; t -= r.meta.duration }
                 return nil
             }
         }
         // A third of them from recordings the world never learned from, first: the fair place to compare.
         // They leave some footage after them, so there is something to compare with.
-        let fair = pick(4, recs.filter { heldOut.contains($0.url) }).map { r, t in (r, min(t, max(0.5, r.meta.duration - 12))) }
+        let fair = pick(4, recs.filter { heldOut.contains($0.url) }).map { r, t in (r, min(t, max(Self.earliest, r.meta.duration - 12))) }
         let chosen = fair + pick(12 - fair.count, recs)
         Task {
             let moments = await Task.detached(priority: .userInitiated) {
                 chosen.map { r, t -> StartMoment in
                     let out = RecordingIO.readAnnotations(r.url).excluded
                     var at = t
-                    if let x = out.first(where: { $0.contains(at) }) { at = x.end + 0.2 < r.meta.duration - 2 ? x.end + 0.2 : max(0.5, x.start - 2) }
+                    if let x = out.first(where: { $0.contains(at) }) { at = x.end + 0.2 < r.meta.duration - 2 ? x.end + 0.2 : max(Self.earliest, x.start - 2) }
                     return .recording(r.url, seconds: (at * 10).rounded() / 10)
                 }
             }.value
@@ -156,8 +160,11 @@ final class PlayController {
         }
     }
 
-    /// Recordings of the chosen world that training holds out.
+    /// Recordings the chosen world was only tested on, and those it learned from. Others it has never met.
     private(set) var heldOut: Set<URL> = []
+    private(set) var learned: Set<URL> = []
+    /// A world sees this much of a recording before it takes over, so it can't start any earlier.
+    nonisolated static let earliest = PlaySession.leastSeen
 
     /// The recording the chosen start is in.
     var startedRecording: LibraryRecording? { if case .recording(let u, _)? = start { library.byURL[u] } else { nil } }
@@ -166,7 +173,7 @@ final class PlayController {
     func choose(recording: URL, at seconds: Double, in world: WorldEntry) {
         guard !isActive else { return }
         selectedWorldID = world.id
-        let m = StartMoment.recording(recording, seconds: (seconds * 10).rounded() / 10)
+        let m = StartMoment.recording(recording, seconds: (max(Self.earliest, seconds) * 10).rounded() / 10)
         start = m
         suggestions.removeAll { $0 == m }
         suggestions.insert(m, at: 0)
@@ -222,7 +229,7 @@ final class PlayController {
         errorMessage = nil; notice = nil; lastRecording = nil
         self.comparing = comparing
         comparison = PlaySession.Comparison()
-        if comparing, case .recording(let u, _) = s { comparesTrained = !heldOut.contains(u) && library.recordings(for: w.definition).contains { $0.url == u } }
+        if comparing, case .recording(let u, _) = s { comparesTrained = learned.contains(u) }
         inWindow = settings.stored.playsInWindow && !comparing
         stats = PlayStats()
         aspect = w.definition.facts?.aspect ?? 1.6
@@ -244,6 +251,11 @@ final class PlayController {
         }
         ses.onPhase = { [weak self, weak ses] p in MainActor.assumeIsolated { if let self, let ses, ses === self.session { self.sessionPhase(p) } } }
         ses.onStats = { [weak self, weak ses] s in MainActor.assumeIsolated { if let self, let ses, ses === self.session { self.stats = s; self.shape(ses.aspect) } } }
+        ses.onRecordingTrouble = { [weak self, weak ses] m in MainActor.assumeIsolated {
+            guard let self, let ses, ses === self.session, self.isRecording else { return }
+            Task { await self.stopRecording(); self.errorMessage = m + (self.lastRecording == nil ? "" : " What was recorded until then is saved.") }
+        } }
+        ses.onRecordingEnded = { [weak self] r in MainActor.assumeIsolated { self?.recordingEnded(r) } }
         Task {
             await waitUntilClosed()
             if session === ses { running = true; frames.open(); realFrames.open(); ses.start() }
@@ -266,10 +278,13 @@ final class PlayController {
         case .playing:
             phase = .playing
             if let a = session?.aspect { shape(a) }
+            // You went elsewhere while it was opening: it waits for you, and recording waits with it.
+            if !inWindow, !isSeen() { return pause() }
             if recordWhenPlaying { recordWhenPlaying = false; startRecording() }
         case .failed(let m):
+            let saved = lastRecording != nil
             finish(); closing = nil
-            errorMessage = m
+            errorMessage = m + (saved ? " What you recorded until then is saved." : "")
         case .idle: finish(); closing = nil
         default: phase = p
             if p == .paused { letGo() }
@@ -409,6 +424,13 @@ final class PlayController {
             errorMessage = "The recording couldn't be saved: \(error.localizedDescription)"
         }
         savingRecording = false
+    }
+
+    /// The session ended by itself and finished its recording on the way out.
+    private func recordingEnded(_ r: Result<URL, Error>) {
+        let kind = recordingKind
+        recordingSince = nil; recordingKind = nil
+        if case .success(let u) = r { lastRecording = u; if kind == .recording { library.refreshInBackground() } }
     }
 
     private static let stamp: DateFormatter = { let f = DateFormatter(); f.locale = Locale(identifier: "en_US_POSIX"); f.dateFormat = "yyyy-MM-dd HH.mm.ss"; return f }()

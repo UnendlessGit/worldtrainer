@@ -51,12 +51,24 @@ final class WorldStore {
     }
 
     func refresh() {
-        let items = (try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil, options: .skipsHiddenFiles)) ?? []
+        let items = (try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: [.addedToDirectoryDateKey], options: .skipsHiddenFiles)) ?? []
         var seen = Set<UUID>()
-        let found = items.filter { $0.pathExtension == WorldPackage.fileExtension }.sorted { $0.path < $1.path }.compactMap { u -> WorldEntry? in
+        let listed = Dictionary(worlds.map { ($0.id, $0.url.lastPathComponent) }, uniquingKeysWith: { a, _ in a })
+        func added(_ u: URL) -> Date { (try? u.resourceValues(forKeys: [.addedToDirectoryDateKey]))?.addedToDirectoryDate ?? .distantPast }
+        let read = items.filter { $0.pathExtension == WorldPackage.fileExtension }.compactMap { u in (try? WorldPackage(url: u).read()).map { (url: u, world: $0) } }
+        // The one already listed comes first, then the one that has been here longest.
+        let found = read.sorted { a, b in
+            let x = listed[a.world.id] == a.url.lastPathComponent, y = listed[b.world.id] == b.url.lastPathComponent
+            return x != y ? x : (added(a.url), a.url.path) < (added(b.url), b.url.path)
+        }.compactMap { u, world -> WorldEntry? in
             let p = WorldPackage(url: u)
-            // A copy made in Finder has the same id as its original: only one of them is listed.
-            guard let d = try? p.read(), seen.insert(d.id).inserted else { return nil }
+            var d = world
+            if !seen.insert(d.id).inserted {
+                // A copy made in Finder has its original's id: it becomes a world of its own.
+                d.id = UUID(); d.name = u.deletingPathExtension().lastPathComponent
+                guard (try? p.write(d)) != nil else { return nil }
+                seen.insert(d.id)
+            }
             return WorldEntry(url: u, definition: d, checkpoints: p.checkpoints())
         }
         let saved = loadOrder()
@@ -164,7 +176,7 @@ final class WorldStore {
         let p = e.package, fm = FileManager.default
         do {
             // run.json: where the trainer keeps the plan of a run that was stopped halfway
-            for u in [p.checkpointsURL, p.pictureURL, p.logURL, p.previewsURL, p.momentsURL, p.url.appendingPathComponent("run.json")] where fm.fileExists(atPath: u.path) {
+            for u in [p.checkpointsURL, p.pictureURL, p.logURL, p.previewsURL, p.momentsURL, p.seenURL, p.url.appendingPathComponent("run.json")] where fm.fileExists(atPath: u.path) {
                 try fm.trashItem(at: u, resultingItemURL: nil)
             }
             lastError = nil

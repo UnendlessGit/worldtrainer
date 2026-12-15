@@ -94,7 +94,7 @@ struct TrainingView: View {
         }
     }
 
-    private func isElsewhere(_ e: WorldEntry) -> Bool { tc.trainedElsewhere && tc.shownWorldID == e.id }
+    private func isElsewhere(_ e: WorldEntry) -> Bool { tc.isTrainedElsewhere(e.id) }
 
     private func stateLabel(_ entry: WorldEntry) -> String {
         if tc.isActive, tc.jobWorldID != entry.id { return "Another world is training" }

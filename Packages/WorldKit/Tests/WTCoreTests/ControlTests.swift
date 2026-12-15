@@ -70,4 +70,33 @@ struct ControlTests {
         b.cropTop = 0.05; #expect(a.cacheKey != b.cacheKey)
         a.fps = 20; #expect(a.cacheKey != PictureSettings().cacheKey)
     }
+    /// Going on from an older checkpoint makes lower step numbers newer. Those must win, and the best stays on top.
+    @Test func newestCheckpointIsByDate() throws {
+        let w = WorldPackage(url: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".wtworld"))
+        defer { try? FileManager.default.removeItem(at: w.url) }
+        for (name, step, age) in [("step-5000", 5000, 100.0), ("step-3250", 3250, 10.0), (WorldPackage.best, 3000, 200.0)] {
+            try FileManager.default.createDirectory(at: w.checkpoint(name), withIntermediateDirectories: true)
+            try Data().write(to: w.weights(name))
+            try w.writeInfo(CheckpointInfo(name: name, step: step, date: Date().addingTimeInterval(-age)))
+        }
+        #expect(w.checkpoints().map(\.name) == [WorldPackage.best, "step-3250", "step-5000"])
+    }
+    @Test func learnedRecordingsAreNeverCalledHeldOut() throws {
+        let w = WorldPackage(url: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".wtworld")), a = UUID(), b = UUID()
+        defer { try? FileManager.default.removeItem(at: w.url) }
+        try FileManager.default.createDirectory(at: w.url, withIntermediateDirectories: true)
+        #expect(w.seen() == nil)
+        w.remember(learned: [a], heldOut: [b]); w.remember(learned: [], heldOut: [a, b])
+        #expect(w.seen()?.learned == [a] && w.seen()?.heldOut == [b])
+    }
+    @Test func onlyOneTrainerPerWorld() throws {
+        let w = WorldPackage(url: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".wtworld"))
+        defer { try? FileManager.default.removeItem(at: w.url) }
+        try FileManager.default.createDirectory(at: w.url, withIntermediateDirectories: true)
+        #expect(!TrainingLock.isHeld(w))
+        var lock = TrainingLock.take(w)
+        #expect(lock != nil && TrainingLock.isHeld(w) && TrainingLock.take(w) == nil)
+        lock = nil
+        #expect(!TrainingLock.isHeld(w))
+    }
 }

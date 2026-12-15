@@ -110,8 +110,8 @@ extension WaypointTrainer {
 
     func practise(from begin: Int, to steps: Int) throws {
         job.emit(.phase(.selfPlay, ""))
-        // A fine-tuned player starts as the pretrained one, already fast; a from-scratch one starts as its teacher.
-        if player.isEmpty { player = tunes ? Waypoint.makeTunable(base, rank: d.training.rank, seed: 1) : teacherAverage?.values ?? teacher }
+        if player.isEmpty { player = firstPlayer() }
+        if job.control.isStopped { player = [:]; return }
         let frozen = (teacherAverage?.values ?? teacher).mapValues { $0.asType(.bfloat16) }, names = frozen.keys.sorted()
         eval(Array(frozen.values))
         let H = history, K = fresh, P = shape.patchWidth, N = N
@@ -203,39 +203,92 @@ extension WaypointTrainer {
                 losses = Array(gaps.suffix(50))
                 progress(rate: 3e-5 * d0Rate, phase: .selfPlay)
             }
-            if k % max(25, self.d.training.validateEvery * 2 / 5) == 0 || k == steps {
+            // These steps take about five times as long as the first stage's, so it looks five times as often (in steps).
+            let t = self.d.training, checks = k % max(25, t.validateEvery * 2 / 5) == 0 || k == steps, shows = k % max(25, t.previewEvery / 5) == 0 || k == steps
+            if checks || shows {
+                // Saved first, so stopping during a check loses nothing.
+                let saved = checks ? try savePlayer(s) : nil
                 job.emit(.phase(.validating, ""))
-                let weights = playable(s.average.values), metrics = longCheck(weights)
-                job.emit(.validation(metrics))
-                try preview(weights, schedule: Self.playSchedule, seconds: 12)
-                try savePlayer(s, metrics)
+                let weights = playable(s.average.values)
+                if let saved, let m = longCheck(weights) { job.emit(.validation(m)); try score(saved, m) }
+                if shows, !job.control.isStopped { try preview(weights, schedule: Self.playSchedule, seconds: 12) }
                 job.emit(.phase(.selfPlay, ""))
                 clock = Date(); timed = 0
             }
         }
-        if job.control.isStopped, step > first + begin { try savePlayer(s, nil) }
+        if job.control.isStopped, step > first + begin, !isSaved { try savePlayer(s) }
+    }
+
+    /// Where practice begins. The pretrained model draws clean pictures in a few steps but doesn't know
+    /// the game; the teacher knows the game but needs many steps. Part of the way from one to the other
+    /// beats both, and how far is measured, because it depends on the game and on how much it learned.
+    private func firstPlayer() -> Parameters {
+        let t = teacherAverage?.values ?? teacher
+        guard tunes else { return t } // nothing to blend with: from scratch it starts as its teacher
+        job.emit(.phase(.selfPlay, "Finding the best starting point"))
+        var best: (blend: Float, score: Double)?
+        func look(_ b: Float) {
+            guard !job.control.isStopped, let m = longCheck(playable(blend(t, b))) else { return }
+            job.emit(.log(String(format: "Starting %.0f%% of the way to the teacher: long-play score %.3f", b * 100, m.heldOut)))
+            if best == nil || m.heldOut < best!.score { best = (b, m.heldOut) }
+            Memory.clearCache()
+        }
+        look(0.6); look(0.85)
+        look(best?.blend == 0.85 ? 1 : 0.35)
+        return blend(t, best?.blend ?? 0.6).mapValues { $0 + 0 }
+    }
+
+    /// Part of a fine-tune: 0 = the pretrained model, 1 = all of it.
+    func blend(_ p: Parameters, _ share: Float) -> Parameters {
+        var p = p
+        for (n, v) in p {
+            if n.hasSuffix(".B") { p[n] = v * share } else if !n.hasSuffix(".A"), let b = base[n] { p[n] = b.asType(.float32) * (1 - share) + v.asType(.float32) * share }
+        }
+        eval(Array(p.values))
+        return p
     }
 
     private var d0Rate: Double { d.training.learningRate / 1e-4 }
 
-    private func savePlayer(_ s: Practice, _ m: WorldMetrics?) throws {
+    private func savePlayer(_ s: Practice) throws -> CheckpointInfo {
         let trained = player
         player = s.average.values
         defer { player = trained }
-        let best = job.package.checkpoints().first { $0.isBest && $0.playable != false }
-        if let m, best?.heldOut == nil || m.heldOut < best!.heldOut! { try save(WorldPackage.best, score: m.heldOut, critic: s.critic) }
-        try save("step-\(step)", score: m?.heldOut, critic: s.critic, moments: s.criticAdam.state(prefix: "critic-adam.").merging(s.playerAdam.state(prefix: "player-adam.")) { $1 })
+        return try save("step-\(step)", score: nil, critic: s.critic, moments: s.criticAdam.state(prefix: "critic-adam.").merging(s.playerAdam.state(prefix: "player-adam.")) { $1 })
     }
 
-    /// Plays held-out recordings' controls for ten seconds from a real start and compares with what really happened.
-    func longCheck(_ weights: Parameters) -> WorldMetrics {
-        let s = held ?? data!, gen = min(Int(10 / span), s.longest - T)
-        guard gen >= 8 else { return WorldMetrics(step: step, heldOut: 1, controlUse: 1, longPlay: [], liveliness: nil, phase: .selfPlay) }
+    /// Writes a checkpoint's score into it, and keeps a copy as the best one if it is.
+    private func score(_ c: CheckpointInfo, _ m: WorldMetrics) throws {
+        var c = c
+        c.heldOut = m.heldOut
+        try job.package.writeInfo(c)
+        job.emit(.checkpoint(c))
+        let best = job.package.checkpoints().first { $0.isBest && $0.playable != false }
+        guard best?.heldOut == nil || m.heldOut < best!.heldOut! else { return }
+        // A copy takes no extra space on this Mac's disk. The optimizers' state stays with the newest one.
+        let fm = FileManager.default, dir = job.package.checkpoint(WorldPackage.best), tmp = job.package.checkpoint(".best.partial")
+        try? fm.removeItem(at: tmp)
+        try fm.copyItem(at: job.package.checkpoint(c.name), to: tmp)
+        try? fm.removeItem(at: tmp.appendingPathComponent("optimizer.safetensors"))
+        c.name = WorldPackage.best
+        try WorldPackage.write(c, to: tmp)
+        try? fm.removeItem(at: dir)
+        try fm.moveItem(at: tmp, to: dir)
+        job.emit(.checkpoint(c))
+    }
+
+    /// Plays held-out recordings' controls for ten seconds from a real start and compares with what
+    /// really happened. nil = stopped, or no recording is long enough to tell.
+    func longCheck(_ weights: Parameters, schedule: [Float] = playSchedule) -> WorldMetrics? {
+        // Held-out recordings that are too short can't tell; the ones it learned from are better than nothing.
+        let least = Int(2 / span), s = held.flatMap { $0.longest >= T + least ? $0 : nil } ?? data!, gen = min(Int(10 / span), s.longest - T)
+        guard gen >= least else { return nil }
         var errors = [Double](repeating: 0, count: gen), n = 0.0, lively = 0.0, different = 0.0, spread = 0.0
         for c in longClips(s, T + gen) {
+            guard goesOn else { return nil }
             let z = c.z, r = rows(c.controls)
             MLXRandom.seed(UInt64(n) + 100)
-            let x = rollout(weights, context: z[0 ..< T], controls: r, count: gen, schedule: Self.playSchedule), y = z[T...]
+            let x = rollout(weights, context: z[0 ..< T], controls: r, count: gen, schedule: schedule), y = z[T...]
             let e = mean(square(x - y), axes: [1, 2, 3]).asArray(Float.self)
             for (j, v) in e.enumerated() { errors[j] += Double(v) }
             let a = decode(x), b = decode(y)
@@ -247,11 +300,11 @@ extension WaypointTrainer {
             var w = r
             for j in T ..< w.count { w[j].swapAt(2 + 65, 2 + 68); w[j].swapAt(2 + 37, 2 + 39); w[j][0] = -w[j][0] }
             MLXRandom.seed(UInt64(n) + 100)
-            let short = min(Int(3 / span), gen), o = rollout(weights, context: z[0 ..< T], controls: w, count: short, schedule: Self.playSchedule)
+            let short = min(Int(3 / span), gen), o = rollout(weights, context: z[0 ..< T], controls: w, count: short, schedule: schedule)
             different += Double(mean(square(o - y[0 ..< short])).item(Float.self)) / max(1e-6, Double(e[0 ..< short].reduce(0, +)) / Double(short))
             n += 1
         }
-        n = max(1, n)
+        guard n > 0, spread > 0 else { return nil }
         // 1 = no more alike than two random moments of the game
         let scale = 1 / max(1e-6, 2 * spread), curve = errors.map { $0 * scale }
         let points = [0.25, 1, 3, 6, 10].map { max(1, Int(($0 / span).rounded())) }.filter { $0 <= gen }.map { HorizonError(seconds: Double($0) * span, error: curve[$0 - 1]) }
@@ -263,9 +316,11 @@ extension WaypointTrainer {
         // Always the same moments: eventful ones from different recordings.
         var out: [(MLXArray, [[Float]])] = []
         let long = s.files.enumerated().filter { $0.element.chunks >= want }.sorted { $0.element.chunks > $1.element.chunks }
-        for (f, file) in long.prefix(24) where out.count < 5 {
-            let a = (file.chunks - want) / 2
-            if !s.isLeftOut(file: f, a ..< a + want) { out.append((file.latents(a ..< a + want).asType(.float32).reshaped([want] + shape.latentShape), file.controls(a ..< a + want))) }
+        for (f, file) in long where out.count < 8 {
+            // From its middle, or the free stretch nearest to it.
+            let middle = (file.chunks - want) / 2
+            guard let a = (0 ... file.chunks - want).sorted(by: { abs($0 - middle) < abs($1 - middle) }).first(where: { !s.isLeftOut(file: f, $0 ..< $0 + want) }) else { continue }
+            out.append((file.latents(a ..< a + want).asType(.float32).reshaped([want] + shape.latentShape), file.controls(a ..< a + want)))
         }
         return out
     }

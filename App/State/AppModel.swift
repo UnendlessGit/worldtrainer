@@ -50,6 +50,7 @@ final class AppModel {
         training = TrainingController(settings: s, worlds: worlds, library: library, downloads: downloads)
         player = PlayController(settings: s, worlds: worlds, library: library, training: training, downloads: downloads)
         training.playIsOpen = { [weak player] in player?.isActive == true }
+        player.isSeen = { [weak self] in LaunchMode.isHeadless || (self?.tab == .play && NSApp.windows.contains { $0.identifier?.rawValue.hasPrefix("main") == true && $0.isVisible }) }
         selectedWorldID = worlds.worlds.first?.id
         NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.refreshAll(); self?.training.seen() }
@@ -58,6 +59,8 @@ final class AppModel {
     }
 
     private func refreshAll() {
+        // AgentTrainer's Library can have been moved in its settings since.
+        if settings.paths.libraryRoot.standardizedFileURL != library.root.standardizedFileURL { applyStorageRoots() }
         library.refreshInBackground()
         worlds.refresh()
         downloads.refresh()

@@ -38,14 +38,14 @@ final class TrainingController {
     /// The world whose history is loaded (the one shown in Training).
     private(set) var shownWorldID: UUID?
     private(set) var history = TrainingHistory()
-    /// Another process (the command line, or a copy of the app) is training the shown world now.
-    private(set) var trainedElsewhere = false
+    /// Worlds another process (the command line, or a copy of the app) is training now.
+    private(set) var elsewhere = Set<UUID>()
+    func isTrainedElsewhere(_ id: UUID) -> Bool { elsewhere.contains(id) }
 
     private(set) var gpuUtilization: Double?
     private(set) var thermal = ProcessInfo.processInfo.thermalState
     @ObservationIgnored private let reader = TrainingLogReader()
     @ObservationIgnored private var monitor: Timer?
-    @ObservationIgnored private var ownJobEnded: [UUID: Date] = [:]
     /// Called when a job ends (nil = it went fine or was stopped).
     @ObservationIgnored private var onEnd: [() -> Void] = []
     /// Held while a job runs. Without it macOS App Naps this app when its window is hidden or
@@ -92,13 +92,22 @@ final class TrainingController {
         // Only publish changes, so an idle window doesn't redraw every second.
         let t = ProcessInfo.processInfo.thermalState
         if t != thermal { thermal = t }
+        ticks += 1
+        if ticks % 2 == 0 { lookElsewhere() }
         guard watching else { return }
         let g = GPUMonitor.utilization()
         if g != gpuUtilization { gpuUtilization = g }
-        ticks += 1
         if ticks % 2 == 0, let id = shownWorldID, !isTraining(id) { Task { await follow() } }
     }
     @ObservationIgnored private var ticks = 0
+
+    /// Whatever trains a world holds its lock, however quiet it is.
+    private func lookElsewhere() {
+        guard !LaunchMode.isSnapshot else { return }
+        let now = Set(worlds.worlds.filter { isElsewhere($0) }.map(\.id))
+        if now != elsewhere { elsewhere = now }
+    }
+    private func isElsewhere(_ e: WorldEntry) -> Bool { !((isActive || engineBusy) && jobWorldID == e.id) && TrainingLock.isHeld(e.package) }
     /// A world is open in Play (set by the app model).
     @ObservationIgnored var playIsOpen: () -> Bool = { false }
     /// The Training tab is on screen.
@@ -111,7 +120,6 @@ final class TrainingController {
         guard shownWorldID != e.id else { return }
         shownWorldID = e.id
         history = TrainingHistory()
-        trainedElsewhere = false
         if !isActive { phase = nil; stage = nil; message = ""; preparation = nil; logs = []; errorMessage = nil }
         Task { await follow(fromStart: true) }
     }
@@ -125,10 +133,7 @@ final class TrainingController {
         guard id == shownWorldID else { return }
         if u.restarted { history = TrainingHistory() }
         if !u.lines.isEmpty { history.add(u.lines) }
-        let mine = isTraining(id) || (ownJobEnded[id].map { (u.modified ?? .distantPast) <= $0.addingTimeInterval(20) } ?? false)
-        let elsewhere = !mine && (u.modified.map { Date().timeIntervalSince($0) < 120 } ?? false) && !LaunchMode.isSnapshot
-        if elsewhere != trainedElsewhere { trainedElsewhere = elsewhere }
-        if !u.lines.isEmpty, elsewhere { previewRevision += 1 }
+        if !u.lines.isEmpty, elsewhere.contains(id) { previewRevision += 1 }
     }
 
     // MARK: Engine
@@ -158,6 +163,8 @@ final class TrainingController {
     }
 
     private func engineFailed(_ e: Error) {
+        // It was there and went away: the same news as `engineLost`, whichever arrives first.
+        if (e as NSError).domain == NSCocoaErrorDomain, (e as NSError).code == NSXPCConnectionInterrupted { return engineLost(nil) }
         engineBusy = false
         guard isActive else { return }
         end(.failed, "The training engine couldn't be reached: \(e.localizedDescription) Try again; if it keeps happening, reinstall WorldTrainer.")
@@ -180,7 +187,6 @@ final class TrainingController {
         phase = p
         pausing = false; underneath = nil
         if let error { errorMessage = error }
-        if let id = jobWorldID { ownJobEnded[id] = Date() }
         message = ""
         worlds.refresh()
         syncActivity()
@@ -260,11 +266,12 @@ final class TrainingController {
     func blocked(_ e: WorldEntry) -> String? {
         if isActive { return jobWorldID == e.id ? "This world is training." : "Another world is training. Stop it first." }
         if playIsOpen() { return "A world is open in Play, and training needs its graphics memory. Stop playing first." }
-        if trainedElsewhere, shownWorldID == e.id { return "Another process is training this world right now. Wait until it finishes." }
+        if elsewhere.contains(e.id) { return "Another process is training this world right now. Wait until it finishes." }
         return nil
     }
 
     func start(_ e: WorldEntry, resumeFrom: String? = nil) {
+        lookElsewhere()
         guard blocked(e) == nil else { errorMessage = blocked(e); return }
         let d = e.definition
         let missing = downloads.missing(for: d.engine)

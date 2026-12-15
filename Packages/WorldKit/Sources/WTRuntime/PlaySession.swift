@@ -33,6 +33,10 @@ public final class PlaySession: @unchecked Sendable {
     public var onComparison: ((Comparison) -> Void)?
     public var onPhase: ((PlayPhase) -> Void)?
     public var onStats: ((PlayStats) -> Void)?
+    /// The running recording has to end now, and why. Main thread.
+    public var onRecordingTrouble: ((String) -> Void)?
+    /// A session that ends by itself finishes its recording first: where it is, or why it couldn't be saved. Main thread.
+    public var onRecordingEnded: ((Result<URL, Error>) -> Void)?
     /// Width ÷ height the picture should be shown at (known once loading is done).
     public private(set) var aspect = 1.6
 
@@ -101,6 +105,7 @@ public final class PlaySession: @unchecked Sendable {
         guard !isRecording else { return }
         let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0"
         let r = try SessionRecorder(kind: kind, folder: folder, name: name, fps: f, width: w, height: h, worldName: n, appVersion: "WorldTrainer \(version)", held: input.heldEvents)
+        r.onTrouble = { [weak self] m in DispatchQueue.main.async { self?.onRecordingTrouble?(m) } }
         input.onEvent = { [weak r] in r?.add($0) }
         lock.withLock { recorder = r }
     }
@@ -124,16 +129,30 @@ public final class PlaySession: @unchecked Sendable {
     }
 
     private func run() {
-        do { try play(); set(.idle) } catch { set(.failed((error as? LocalizedError)?.errorDescription ?? "\(error)")) }
+        var end = PlayPhase.idle
+        do { try play() } catch { end = .failed((error as? LocalizedError)?.errorDescription ?? "\(error)") }
+        // However it ended, what was recorded is kept.
+        if isRecording {
+            let g = DispatchGroup()
+            g.enter()
+            Task {
+                let r: Result<URL, Error>
+                do { r = .success(try await self.stopRecording()) } catch { r = .failure(error) }
+                DispatchQueue.main.async { [weak self] in self?.onRecordingEnded?(r) }
+                g.leave()
+            }
+            g.wait()
+        }
+        set(end)
         let left: [Command] = lock.withLock { stopped = true; let c = commands; commands = []; return c }
         for c in left { if case .save(_, let k) = c { k.resume(throwing: CancellationError()) } }
         shower.stop()
-        MLX.GPU.clearCache()
+        Memory.clearCache()
     }
 
     private func play() throws {
         set(.loading("Loading the world"))
-        MLX.GPU.set(cacheLimit: 1 << 30)
+        Memory.cacheLimit = 1 << 30
         let package = WorldPackage(url: setup.world), d = try package.read()
         let drawer = try WorldLoader.drawer(world: setup.world, checkpoint: setup.checkpoint, pretrainedRoot: setup.pretrainedRoot)
         let opts = lock.withLock { options }
@@ -226,7 +245,17 @@ public final class PlaySession: @unchecked Sendable {
             stats.delayMilliseconds = (at - t0 + max(period, took) / 2) * 1000; stats.playedSeconds = Double(drawer.position - origin) * period
             if now() - lastStats > 0.25 { lastStats = now(); let s = stats; DispatchQueue.main.async { [weak self] in self?.onStats?(s) } }
         }
-        if isRecording { let g = DispatchGroup(); g.enter(); Task { _ = try? await self.stopRecording(); g.leave() }; g.wait() }
+    }
+
+    /// The least a world has to see before it can go on: two seconds.
+    public static let leastSeen = 2.0
+    /// The stretch of a recording the world sees before it takes over at `seconds`: as much as it can
+    /// remember, or less near the recording's start.
+    private static func before(_ seconds: Double, _ v: RecordingView, _ drawer: WorldDrawer, _ period: Double) -> (from: Double, chunks: Int) {
+        let n = drawer.framesPerChunk, least = min(drawer.contextChunks, Int((leastSeen / period).rounded(.up)))
+        let chunks = min(drawer.contextChunks, max(least, Int((seconds / period + 0.01).rounded(.down))), v.chunks(from: v.first, framesPerChunk: n))
+        let from = max(v.first, min(v.first + seconds, v.last) - Double(chunks) * period)
+        return (from, min(chunks, v.chunks(from: from, framesPerChunk: n)))
     }
 
     private func begin(_ drawer: WorldDrawer, _ package: WorldPackage, _ d: WorldDefinition) throws {
@@ -237,9 +266,7 @@ public final class PlaySession: @unchecked Sendable {
         case .recording(let url, let seconds):
             let v = try RecordingView(url, picture: d.picture)
             aspect = v.aspect
-            let want = Double(drawer.contextChunks) * period
-            let end = min(max(seconds + v.first, v.first + min(want, v.last - v.first)), v.last)
-            let start = max(v.first, end - want), chunks = min(drawer.contextChunks, v.chunks(from: start, framesPerChunk: n))
+            let (start, chunks) = Self.before(seconds, v, drawer, period)
             guard chunks > 0 else { throw WorldModelError.noData("This recording is too short to start from.") }
             var px = [UInt8](); px.reserveCapacity(chunks * n * drawer.width * drawer.height * 3)
             try v.frames(from: start, width: drawer.width, height: drawer.height) { i, b in px.append(contentsOf: b); return i + 1 < chunks * n }
@@ -254,8 +281,7 @@ public final class PlaySession: @unchecked Sendable {
     private func truth(_ drawer: WorldDrawer, _ d: WorldDefinition) throws -> Truth {
         guard case .recording(let url, let seconds) = setup.start else { throw WorldModelError.unsupported("Comparing needs to start from a recording.") }
         let v = try RecordingView(url, picture: d.picture), n = drawer.framesPerChunk, period = Double(n) / d.picture.fps
-        let want = Double(drawer.contextChunks) * period, end = min(max(seconds + v.first, v.first + min(want, v.last - v.first)), v.last), from = max(v.first, end - want)
-        let seen = min(drawer.contextChunks, v.chunks(from: from, framesPerChunk: n)), all = v.chunks(from: from, framesPerChunk: n)
+        let (from, seen) = Self.before(seconds, v, drawer, period), all = v.chunks(from: from, framesPerChunk: n)
         let count = min(all - seen, Int(Self.longestComparison / period))
         guard count > 0 else { throw WorldModelError.noData("The recording ends here. Pick an earlier moment to compare.") }
         let lag = RecordingView.lag(framesPerChunk: n), size = drawer.width * drawer.height

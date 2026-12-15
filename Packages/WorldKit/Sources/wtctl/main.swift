@@ -17,6 +17,8 @@ do {
     case "parity": try Parity.run(option("ref") ?? "", weights: option("weights") ?? "", vae: option("vae") ?? "")
     case "bench": try Bench.play(weights: option("weights") ?? "", vae: option("vae") ?? "")
     case "train": try TrainCommand.run(world: option("world") ?? "", library: option("library") ?? AppPaths.standard.libraryRoot.path, cache: option("cache"), pretrained: option("pretrained"))
+    case "judge": try TrainCommand.judge(world: option("world") ?? "", library: option("library") ?? AppPaths.standard.libraryRoot.path, cache: option("cache"), pretrained: option("pretrained"),
+                                        entries: (option("checkpoints") ?? "best").split(separator: ",").map(String.init), steps: (option("steps") ?? "3").split(separator: ",").compactMap { Int($0) }, preview: flag("preview"))
     case "graph-parity": try GraphParity.run(option("ref") ?? "", weights: option("weights") ?? "")
     case "prep": try GraphParity.prepare(library: option("library") ?? "", cache: option("cache") ?? "", vae: option("vae") ?? "", limit: Int(option("limit") ?? "10")!)
     case "smooth":
@@ -42,6 +44,7 @@ do {
         wtctl train --world <w.wtworld> [--library <dir>] [--cache <dir>]       the same training the app runs
         wtctl play --world <w> --recording <r.atrec> --at <s> --keys w,wa,s     plays without a window and prints the pace
         wtctl compare --world <w> --recording <r> --at <s>                      how long it stays true to the recording
+        wtctl judge --world <w> [--checkpoints a,b:teacher@0.5] [--steps 3,4] [--preview]   the long-drive test on held-out recordings
         wtctl bench | parity | graph-parity | smooth | prep                     developer checks
         """)
     }

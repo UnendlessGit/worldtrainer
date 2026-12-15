@@ -57,6 +57,8 @@ public final class WorldTrainer {
     public func run() {
         do {
             let d = try package.read()
+            guard let lock = TrainingLock.take(package) else { throw WorldModelError.noData("Another process is training this world right now. Wait until it finishes.") }
+            defer { withExtendedLifetime(lock) {} }
             Memory.memoryLimit = Int(request.memoryLimitGB * 1_073_741_824)
             Memory.cacheLimit = 2 << 30
             try WaypointTrainer(self, d).run()
@@ -86,16 +88,20 @@ public final class WorldTrainer {
         try store.prepare(request.trainRecordings + request.heldOutRecordings, codec: codec, cancelled: { self.control.wait(); return self.control.isStopped },
                           progress: { self.emit(.preparation($0)) }, problem: { self.emit(.log($0)) })
         if control.isStopped { throw CancellationError() }
+        var ids: [URL: UUID] = [:]
         func open(_ urls: [URL], phases: Range<Int>) -> [LatentFile] {
             urls.flatMap { u -> [LatentFile] in
                 guard let id = try? RecordingIO.readMeta(u).id else { return [] }
-                return phases.compactMap { try? LatentFile(store.url(id, phase: $0)) }
+                ids[u] = id
+                return phases.compactMap { try? store.open(u, id: id, phase: $0) }
             }
         }
         let train = ClipSampler(open(request.trainRecordings.filter { !held.contains($0) }, phases: 0 ..< store.phases.count), mouseScale: d.facts?.mouseScale, seed: 1)
-        guard train.totalChunks > 0, train.longest >= least else { throw WorldModelError.noData("There isn't enough footage to learn from. Record at least a few clips longer than \(Int((Double(least * n) / d.picture.fps).rounded(.up))) seconds.") }
+        guard train.totalChunks > 0, train.longest >= least else { throw WorldModelError.noData("There isn't enough footage to learn from. Record at least a few clips longer than \(Int((Double(least * n) / d.picture.fps).rounded(.up))) seconds (without parts you left out).") }
         let h = open(request.heldOutRecordings, phases: 0 ..< 1)
-        let heldOut = h.contains { $0.chunks >= least } ? ClipSampler(h, mouseScale: train.mouseScale, seed: 2) : nil
+        var heldOut: ClipSampler? = h.isEmpty ? nil : ClipSampler(h, mouseScale: train.mouseScale, seed: 2)
+        if let l = heldOut?.longest, l < least { heldOut = nil }
+        package.remember(learned: request.trainRecordings.filter { !held.contains($0) }.compactMap { ids[$0] }, heldOut: request.heldOutRecordings.compactMap { ids[$0] })
         save(facts: WorldFacts(mouseScale: train.mouseScale, aspect: train.aspect, controls: train.controls, usesMouse: train.usesMouse,
                                seconds: Double(train.totalChunks * n) / Double(store.phases.count) / d.picture.fps, recordings: request.trainRecordings.count))
         return (train, heldOut)
