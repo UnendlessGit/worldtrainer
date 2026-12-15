@@ -165,7 +165,7 @@ struct TrainingView: View {
     private func timeLeft(_ e: WorldEntry) -> String? {
         if tc.isTraining(e.id) { return tc.secondsLeft?.roughDuration }
         guard isElsewhere(e), let p = tc.history.last, let s = tc.history.secondsPerStep(in: p.stage) else { return nil }
-        return TrainingController.secondsLeft(p, now: s, e.definition, history: tc.history)?.roughDuration
+        return TrainingController.secondsLeft(p, now: s, e.definition, history: tc.history).roughDuration
     }
 
     static func short(_ v: Double) -> String { v >= 100 ? String(format: "%.0f", v) : v >= 10 ? String(format: "%.1f", v) : String(format: "%.2f", v) }

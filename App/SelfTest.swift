@@ -175,7 +175,8 @@ enum SelfTest {
         // posted: the mark AgentTrainer's events carry. `dx`: what a camera move reports.
         func send(_ e: NSEvent?, posted: Bool, dx: Double = 0) {
             guard let c = e?.cgEvent?.copy() else { return }
-            if posted { c.setIntegerValueField(.eventSourceUserData, value: 0x4154) }
+            // Real keys and clicks name no process; AgentTrainer's carry its mark.
+            if posted { c.setIntegerValueField(.eventSourceUserData, value: 0x4147_5452) } else { c.setIntegerValueField(.eventSourceUnixProcessID, value: 0) }
             if dx != 0 { c.setIntegerValueField(.mouseEventDeltaX, value: Int64(dx)); c.setDoubleValueField(.mouseEventDeltaX, value: dx) }
             if let n = NSEvent(cgEvent: c) { NSApp.postEvent(n, atStart: false) }
         }
@@ -291,9 +292,12 @@ enum SelfTest {
         let small = RunPlan(steps: 900, training: t)
         check(abs(RunPlan(total: small.total, training: t).practising - small.practising) <= 1, "also for a short run")
         t.sharpensPicture = false
-        check(RunPlan(steps: 4600, training: t).seconds(engine: .waypoint).map(\.aboutDuration) == "about 4 hours", "4,600 steps are about 4 hours (\(RunPlan(steps: 4600, training: t).seconds(engine: .waypoint)?.aboutDuration ?? "–"))")
-        let whole = RunPlan(steps: 4600, training: t), full = whole.seconds(engine: .waypoint)!
-        check(whole.seconds(after: whole.learning, engine: .waypoint)! > full * 0.4, "after learning the game, about half the time is still to come")
+        let d = WorldDefinition(name: "x", engine: .waypoint), whole = RunPlan(steps: 4600, training: t), full = whole.seconds(d)
+        check(full.aboutDuration == "about 4 hours", "4,600 steps are \(full.aboutDuration)")
+        check(whole.seconds(after: whole.learning, d) > full * 0.4, "after learning the game, about half the time is still to come")
+        check(abs(whole.seconds(d, measured: { $0 == .training ? 3.8 : nil }) - full * 2) < 1, "a Mac half as fast takes twice as long in every stage")
+        var big = WorldDefinition(name: "y", engine: .scratch); big.scratch.dim = 1280
+        check(abs(RunPlan.pace(.training, big) - 4.4) < 1e-9, "a world from scratch twice as wide takes four times as long per step")
     }
 
     @MainActor private static func logReader() async {

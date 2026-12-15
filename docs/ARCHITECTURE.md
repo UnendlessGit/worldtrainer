@@ -1,0 +1,81 @@
+# WorldTrainer architecture
+
+## Processes and modules
+
+| Piece | Where | What it does |
+|---|---|---|
+| `WorldTrainer.app` | app process | SwiftUI UI, playing worlds |
+| `WorldTrainerEngine.xpc` | XPC service | training, apart from the app; frees its memory when a job ends |
+| `WTCore` | package | AgentTrainer's recording format, worlds, controls, the training protocol |
+| `WTMedia` | package | video decoding, title-bar detection, cropping, masks |
+| `WTModel` | package | the world model and the video codec in MLX |
+| `WTTraining` | package | prepared data, sampling, the three training stages, checks |
+| `WTRuntime` | package | live play, smooth motion, upscaling, comparing, recording |
+| `wtctl` | CLI | the same training and play without the app, plus checks against reference code |
+
+## From a recording to training data
+
+1. **Crop.** Each recording's title bar (and menu bar) is found by its traffic-light buttons, or by its flat
+   colour while macOS covers those buttons during capture. Display and window recordings end up identical.
+2. **Clock.** Frames are read at the world's rate (16 fps) using the video's own time stamps, anchored on the
+   first picture (parts split from a long recording don't start at 0).
+3. **Codec.** 4 frames of 512x256 become one 32x16x32 latent. Each recording is prepared twice, 2.5 frames apart.
+4. **Controls.** One row per chunk: how much of the time each key was held (so taps and presses differ), mouse
+   movement, scrolling. **The codec's output runs 3 frames behind its input**; controls are lined up with what
+   a chunk *shows*. Without that shift, keys were paired with pictures 190 ms too early.
+5. **Sampling.** Key changes, turning and moving pictures come up more often than standing still.
+
+Prepared data is memory-mapped, so the size of the library doesn't matter for memory.
+
+## The model (Pretrained)
+
+Waypoint 1.5, 360p: 24 layers, width 2048, 128 tokens per chunk of 4 frames, rotary positions over x, y and
+time, controls fused into every third layer. Memory: the last 16 chunks (4 s), and in every fourth layer each
+8th of the last 128 chunks (32 s).
+
+**From scratch** uses the same code with a smaller width and depth, one frame per chunk, one set of
+noise-level heads shared by all layers, and no pretrained weights.
+
+## Training
+
+Stages share one frozen base. Fine-tunes are low-rank updates (rank 64 by default) plus the control input and
+the layers in and out of the latents at a tenth of the rate.
+
+1. **Learning the game (the teacher).** Flow matching with its own noise level per chunk (diffusion forcing).
+   60% of clips start with real, clean history; 30% reach far back with every 8th chunk; 35% share one level.
+2. **Practising long play (the player).** Ordinary training makes a few-step model blurry: the loss halved
+   while rollouts melted within 3 s. So the player never trains on that loss. It plays on from its own
+   pictures, and moves along the difference between what the teacher and a critic think of them (distribution
+   matching with self-forcing). 40% of drives borrow controls from another recording, so it practises moves
+   nobody recorded. Draws in 3 steps.
+3. **Sharpening the picture.** The decoder is fine-tuned on the game (pixels, edges, and the frozen encoder's
+   own features), and kept only if held-out footage really looks better.
+
+## Checks
+
+- *Next-picture error* on held-out recordings, at the noise levels Play uses.
+- *Controls*: how much worse the next picture gets with left and right swapped, on clips that turn.
+- *Long play*: plays held-out controls for 10 s and compares with what really happened. 1 = as different as two
+  random moments. Combined with how much detail is left, this picks the best checkpoint.
+- *Compare* in Play: how many seconds the world stays clearly the same place as the recording.
+
+## Play
+
+The world draws on its own thread. It reads the keys as late as it can and still finish in time, shows the
+chunk's pictures exactly when due, and remembers the chunk while they are on screen. Rewind and saved moments
+keep only latents and controls (about 1 MB) and rebuild the memory from them.
+
+Measured on an M3 Max with 36 GB, nothing else running:
+
+| | |
+|---|---|
+| 4 steps | 269 ms per chunk, 14.9 fps |
+| 3 steps | 223 ms per chunk, 16 fps in real time |
+| 2 steps | 172 ms per chunk, 16 fps in real time, with time to spare |
+| Smooth motion | 1.9 ms per in-between picture; 32 pictures per second on screen |
+| Upscaling to 1574x960 | 2.5 ms (MetalFX; closer to real footage than plain scaling or Apple's AI upscaler) |
+
+## Verified against reference code
+
+`wtctl parity` and `graph-parity` compare with the research implementation on the same inputs: encoder
+identical, decoder 0.6%, drawn chunks 0.5 to 1.1%, training forward identical, gradients 1.1% (bf16 rounding).

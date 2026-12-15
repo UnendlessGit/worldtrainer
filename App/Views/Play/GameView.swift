@@ -130,11 +130,11 @@ final class GameNSView: NSView {
 
     private func letGo() { down = []; buttonsDown = []; player.letGo() }
 
-    /// Sent by another app (an agent playing here) instead of coming from the keyboard or mouse.
-    private static func isPosted(_ e: NSEvent) -> Bool {
-        guard let c = e.cgEvent else { return false }
-        return c.getIntegerValueField(.eventSourceUnixProcessID) != 0 || c.getIntegerValueField(.eventSourceUserData) != 0
-    }
+    /// Marked by the app that made it, as AgentTrainer marks everything its agents do.
+    private static func isAgents(_ e: NSEvent) -> Bool { e.cgEvent.map { $0.getIntegerValueField(.eventSourceUserData) != 0 } ?? false }
+    /// Made by any app instead of coming from the keyboard or mouse. (Tools that remap a mouse or
+    /// keyboard do this too, so Esc never goes by it.)
+    private static func isPosted(_ e: NSEvent) -> Bool { isAgents(e) || e.cgEvent.map { $0.getIntegerValueField(.eventSourceUnixProcessID) != 0 } ?? false }
 
     /// In its own window the mouse counts as soon as it is over the picture, held or not.
     private func pointsHere(_ e: NSEvent) -> Bool {
@@ -172,11 +172,11 @@ final class GameNSView: NSView {
 
     override func keyDown(with e: NSEvent) {
         // Esc belongs to you: it frees the mouse and pauses. One sent by an agent is a key like any other.
-        if e.keyCode == 0x35, !(place == .window && Self.isPosted(e)) { if !e.isARepeat { player.escape() }; return }
+        if e.keyCode == 0x35, !(place == .window && Self.isAgents(e)) { if !e.isARepeat { player.escape() }; return }
         // ⌘ combinations are for the app and macOS, never for the world.
         guard !e.modifierFlags.contains(.command) else { return super.keyDown(with: e) }
         guard live else {
-            if e.keyCode == 0x31, player.isPaused, !e.isARepeat, !(place == .window && Self.isPosted(e)) { player.resume() }
+            if e.keyCode == 0x31, player.isPaused, !e.isARepeat, !(place == .window && Self.isAgents(e)) { player.resume() }
             return
         }
         guard !e.isARepeat else { return }
@@ -207,7 +207,7 @@ final class GameNSView: NSView {
     private func press(_ e: NSEvent) {
         window?.makeFirstResponder(self)
         let posted = place == .window && Self.isPosted(e)
-        if player.isPaused, !posted { player.resume(); if player.usesMouse { player.capture(centre: centre) }; return }
+        if player.isPaused, !(place == .window && Self.isAgents(e)) { player.resume(); if player.usesMouse { player.capture(centre: centre) }; return }
         guard live, !player.comparing else { return }
         if place == .window {
             // Here every click counts. Yours also takes the mouse, so you can turn without running out

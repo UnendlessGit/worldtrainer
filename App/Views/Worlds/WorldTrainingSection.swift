@@ -20,9 +20,9 @@ struct WorldTrainingSection: View {
                     if def.training.steps != 0 {
                         Row(title: "Steps") { NumberStepper(value: $def.training.steps, range: 100 ... 200_000, step: def.training.steps >= 5000 ? 1000 : 100, format: { $0.formatted() }) }
                     }
-                    if !set.train.isEmpty {
+                    if let time {
                         Row(title: "Time it takes", detail: stages(plan)) {
-                            Text(time ?? "not measured yet").font(Theme.font(14, .semibold)).foregroundStyle(time == nil ? Theme.muted : Theme.text).contentTransition(.numericText()).multilineTextAlignment(.trailing)
+                            Text(time).font(Theme.font(14, .semibold)).foregroundStyle(Theme.text).contentTransition(.numericText()).multilineTextAlignment(.trailing)
                         }
                     }
                     Row(title: "Learning rate", detail: "How big each correction is. Too high falls apart, too low barely learns; 1e-4 is a safe start.") {

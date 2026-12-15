@@ -79,15 +79,12 @@ final class TrainingController {
     var secondsLeft: Double? {
         guard isActive, phase != .paused, stage != .preparing, let p = live, !recentPace.isEmpty else { return nil }
         let now = recentPace.reduce(0, +) / Double(recentPace.count)
-        guard let w = worlds.entry(jobWorldID) else { return nil }
-        return Self.secondsLeft(p, now: now, w.definition, history: shownWorldID == jobWorldID ? history : nil)
+        return worlds.entry(jobWorldID).map { Self.secondsLeft(p, now: now, $0.definition, history: shownWorldID == jobWorldID ? history : nil) }
     }
 
     /// Time left with each stage at its own pace: a long-play step takes about five times an ordinary one.
-    static func secondsLeft(_ p: WorldProgress, now: Double, _ d: WorldDefinition, history h: TrainingHistory?) -> Double? {
-        RunPlan(total: p.totalSteps - p.runStart, training: d.training).seconds(after: p.step - p.runStart, engine: d.engine) { s in
-            s == p.stage ? now : h?.secondsPerStep(in: s) ?? RunPlan.pace(s, d.engine, while: p.stage, at: now)
-        }
+    static func secondsLeft(_ p: WorldProgress, now: Double, _ d: WorldDefinition, history h: TrainingHistory?) -> Double {
+        RunPlan(total: p.totalSteps - p.runStart, training: d.training).seconds(after: p.step - p.runStart, d) { $0 == p.stage ? now : h?.secondsPerStep(in: $0) }
     }
 
     private func tick() {
@@ -239,13 +236,13 @@ final class TrainingController {
         RunPlan(steps: d.training.steps > 0 ? d.training.steps : WorldTraining.automaticSteps(seconds: data(for: d).seconds, clipSeconds: d.clipSeconds, engine: d.engine), training: d.training)
     }
 
-    /// How long that takes, in words: "about 4 hours" (nil = not known yet for this kind of world).
+    /// How long that takes, in words: "about 4 hours" (nil = there is nothing to learn from yet).
     func duration(_ d: WorldDefinition) -> String? {
         // This world's own pace, if it was trained here before.
         let known = shownWorldID == d.id ? history : nil
-        guard !data(for: d).train.isEmpty, let s = plan(d).seconds(engine: d.engine, pace: { known?.secondsPerStep(in: $0) }) else { return nil }
+        guard !data(for: d).train.isEmpty else { return nil }
         let measured = known?.secondsPerStep() != nil || SystemInfo.chipName.contains("M3 Max")
-        return s.aboutDuration + (measured ? "" : " on an M3 Max")
+        return plan(d).seconds(d, measured: { known?.secondsPerStep(in: $0) }).aboutDuration + (measured ? "" : " on an M3 Max")
     }
 
     /// Why this world can't start training now (nil = it can).

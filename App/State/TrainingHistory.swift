@@ -109,34 +109,25 @@ struct RunPlan: Equatable {
 
     func steps(in s: TrainingPhase) -> Int { s == .selfPlay ? practising : s == .picture ? sharpening : learning }
 
-    /// Seconds a step takes, measured on an M3 Max (nil = not known).
-    static func pace(_ s: TrainingPhase, _ e: WorldEngine) -> Double? {
-        guard e == .waypoint else { return nil }
-        return s == .training ? 1.9 : s == .selfPlay ? 10 : nil
+    /// Seconds a step takes, measured on an M3 Max with nothing else running. Worlds from scratch were
+    /// timed at 640 × 12 with 32 frames of memory; other sizes are scaled from that.
+    static func pace(_ s: TrainingPhase, _ d: WorldDefinition) -> Double {
+        if s == .picture { return 0.5 }
+        guard d.engine == .scratch else { return s == .selfPlay ? 10 : 1.9 }
+        let a = d.scratch, size = Double(a.layers) / 12 * pow(Double(a.dim) / 640, 2) * Double(a.context) / 32
+        return (s == .selfPlay ? 4.3 : 1.1) * size
     }
 
-    /// The pace of a stage that isn't running, judged by how fast the one that is goes.
-    static func pace(_ s: TrainingPhase, _ e: WorldEngine, while now: TrainingPhase, at seconds: Double) -> Double? {
-        if s == now { return seconds }
-        if let a = pace(s, e), let b = pace(now, e) { return seconds * a / b }
-        // A long-play step takes about five ordinary ones, for either kind of world.
-        if s == .selfPlay, now == .training { return seconds * 5 }
-        if s == .training, now == .selfPlay { return seconds / 5 }
-        return nil
-    }
-
-    /// Seconds from `done` steps into the run to its end. `pace` can know better (measured here).
-    func seconds(after done: Int = 0, engine: WorldEngine, pace: (TrainingPhase) -> Double? = { _ in nil }) -> Double? {
+    /// Seconds from `done` steps into the run to its end. `measured`: the world's own pace on this Mac,
+    /// as far as its log knows it. Stages it doesn't know are scaled by one it does.
+    func seconds(after done: Int = 0, _ d: WorldDefinition, measured: (TrainingPhase) -> Double? = { _ in nil }) -> Double {
+        let known = [TrainingPhase.training, .selfPlay].compactMap { s in measured(s).map { $0 / Self.pace(s, d) } }.first ?? 1
         var left = 0.0, before = 0
         for s in TrainingHistory.stages {
             let n = steps(in: s), todo = min(n, max(0, before + n - done))
             before += n
             guard todo > 0 else { continue }
-            guard let p = pace(s) ?? Self.pace(s, engine) else {
-                // Sharpening is short next to the rest: leaving it out changes little.
-                if s == .picture { continue } else { return nil }
-            }
-            left += Double(todo) * p
+            left += Double(todo) * (measured(s) ?? Self.pace(s, d) * known)
         }
         return left
     }

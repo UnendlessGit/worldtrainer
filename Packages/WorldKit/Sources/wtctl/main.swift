@@ -37,6 +37,12 @@ do {
         try await PlayTest.run(world: option("world") ?? "", recording: option("recording") ?? "", at: Double(option("at") ?? "10")!, seconds: Double(option("seconds") ?? "10")!,
                                keys: (option("keys") ?? "w").split(separator: ",").map(String.init), record: option("record").flatMap(PlayRecordingKind.init), out: option("out") ?? ".",
                                steps: Int(option("steps") ?? "4")!, pretrained: option("pretrained").map { URL(fileURLWithPath: $0) } ?? AppPaths.standard.pretrainedRoot)
-    default: fail("usage: wtctl parity|bench …")
+    default: fail("""
+        wtctl make-world --folder <dir> --name <name> [--engine waypoint|scratch] [--folders a,b] [--steps n] [--selfplay 0...1]
+        wtctl train --world <w.wtworld> [--library <dir>] [--cache <dir>]       the same training the app runs
+        wtctl play --world <w> --recording <r.atrec> --at <s> --keys w,wa,s     plays without a window and prints the pace
+        wtctl compare --world <w> --recording <r> --at <s>                      how long it stays true to the recording
+        wtctl bench | parity | graph-parity | smooth | prep                     developer checks
+        """)
     }
 } catch { fail("error: \(error.localizedDescription)") }
