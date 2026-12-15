@@ -49,7 +49,7 @@ final class SessionRecorder {
         if kind == .recording { for e in held { events.append(BinaryRecords.encode(e)); eventCount += 1 } }
     }
 
-    func add(_ e: InputEventRecord) { guard kind == .recording else { return }; lock.withLock { if count > 0 { pending.append(e) } } }
+    func add(_ e: InputEventRecord) { guard kind == .recording else { return }; lock.withLock { pending.append(e) } }
 
     /// A picture that just went on screen.
     func add(_ pb: CVPixelBuffer) {
@@ -57,16 +57,15 @@ final class SessionRecorder {
         lock.lock()
         let k = count
         count += 1
-        // Inputs since the previous picture belong between it and this one, on the world's clock.
-        if k > 0 {
-            let a = Double(k - 1) / fps, span = Double(max(1, host - lastHost))
-            for var e in pending {
-                let s = min(1, max(0, (Double(e.timeNs) - Double(lastHost)) / span))
-                e.timeNs = Int64((a + s / fps) * 1e9)
-                events.append(BinaryRecords.encode(e)); eventCount += 1
-            }
-            pending = []
+        // Inputs since the previous picture belong between it and this one, on the world's clock;
+        // those before the first picture happen at its very start.
+        let a = Double(max(0, k - 1)) / fps, gap = Double(max(1, host - lastHost))
+        for var e in pending {
+            let s = k == 0 ? 0 : min(1, max(0, (Double(e.timeNs) - Double(lastHost)) / gap))
+            e.timeNs = Int64((a + s / fps) * 1e9)
+            events.append(BinaryRecords.encode(e)); eventCount += 1
         }
+        pending = []
         lastHost = host
         frames.append(BinaryRecords.encode(FrameRecord(index: UInt32(k), timeNs: Int64(Double(k) / fps * 1e9), hostNs: host)))
         lock.unlock()

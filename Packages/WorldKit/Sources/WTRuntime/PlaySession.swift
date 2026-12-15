@@ -16,18 +16,41 @@ public final class PlaySession: @unchecked Sendable {
         public var start: StartMoment
         public var options: PlayOptions
         public var pretrainedRoot: URL
-        public init(world: URL, checkpoint: String? = nil, start: StartMoment, options: PlayOptions = .init(), pretrainedRoot: URL) {
-            self.world = world; self.checkpoint = checkpoint; self.start = start; self.options = options; self.pretrainedRoot = pretrainedRoot
+        /// Compare: the recording's own keys drive the world (yours are ignored) and its real
+        /// pictures arrive in step through ``PlaySession/onReal``. Needs a `.recording` start.
+        public var compares = false
+        public init(world: URL, checkpoint: String? = nil, start: StartMoment, options: PlayOptions = .init(), pretrainedRoot: URL, compares: Bool = false) {
+            self.world = world; self.checkpoint = checkpoint; self.start = start; self.options = options; self.pretrainedRoot = pretrainedRoot; self.compares = compares
         }
     }
     public let setup: Setup
     public let input = PlayInput()
     /// A finished picture (IOSurface-backed BGRA) to show now. Called on a background thread.
     public var onFrame: ((CVPixelBuffer) -> Void)?
+    /// Compare: what really happened at the moment `onFrame` shows. Called right before it, on the same thread.
+    public var onReal: ((CVPixelBuffer) -> Void)?
+    /// Compare: how alike the two are so far. Main thread.
+    public var onComparison: ((Comparison) -> Void)?
     public var onPhase: ((PlayPhase) -> Void)?
     public var onStats: ((PlayStats) -> Void)?
     /// Width ÷ height the picture should be shown at (known once loading is done).
     public private(set) var aspect = 1.6
+
+    public struct Comparison: Hashable, Sendable {
+        /// Seconds since the world went on alone, and how alike each moment was: 1 = the same
+        /// picture, 0 = no more alike than two random moments of the recording.
+        public var seconds: [Double] = [], match: [Double] = []
+        /// How long it stayed clearly the same place (match above one half).
+        public var trueSeconds = 0.0
+        /// Buttons the recording holds right now (virtual-key codes), for the on-screen keys.
+        public var held: Set<Int> = []
+        /// The recording has no more footage: play has stopped here.
+        public var ended = false
+        public init() {}
+    }
+    /// Real footage and controls after the start, for comparing.
+    private struct Truth { var controls: [ControlVector]; var frames: [UInt8]; var count: Int; var baseline: Double }
+    private static let longestComparison = 40.0
 
     private enum Command { case restart, rewind(Double), save(String, CheckedContinuation<SavedMoment, Error>) }
     private let lock = NSLock()
@@ -47,7 +70,7 @@ public final class PlaySession: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         guard !started else { return }
         started = true
-        shower.show = { [weak self] in self?.show($0, real: $1) }
+        shower.show = { [weak self] in self?.show($0, own: $1, truth: $2) }
         let t = Thread { [self] in run() }
         t.name = "WorldTrainer world"; t.qualityOfService = .userInteractive; t.stackSize = 16 << 20
         t.start()
@@ -93,9 +116,10 @@ public final class PlaySession: @unchecked Sendable {
 
     private func set(_ p: PlayPhase) { guard p != phase else { return }; phase = p; DispatchQueue.main.async { [weak self] in self?.onPhase?(p) } }
 
-    private func show(_ pb: CVPixelBuffer, real: Bool) {
+    private func show(_ pb: CVPixelBuffer, own: Bool, truth: CVPixelBuffer?) {
         let r: SessionRecorder? = lock.withLock { lastFrame = pb; return recorder }
-        if real { r?.add(pb) } // recordings keep the world's own pictures only
+        if let truth { onReal?(truth) }
+        if own { r?.add(pb) } // recordings keep the world's own pictures only
         onFrame?(pb)
     }
 
@@ -116,6 +140,8 @@ public final class PlaySession: @unchecked Sendable {
         MLXRandom.seed(opts.seed ?? UInt64.random(in: 0 ... UInt64.max / 2))
         set(.loading("Setting the scene"))
         try begin(drawer, package, d)
+        let truth = setup.compares ? try self.truth(drawer, d) : nil
+        var comparison = Comparison()
         if lock.withLock({ stopped }) { return }
         aspect = d.facts?.aspect ?? aspect
         var painter = FramePainter(sourceWidth: drawer.width, sourceHeight: drawer.height, aspect: aspect, targetHeight: 960, sharp: opts.upscales)
@@ -133,8 +159,11 @@ public final class PlaySession: @unchecked Sendable {
             for c in todo {
                 shower.clear(); smooth?.reset()
                 switch c {
-                case .restart: try begin(drawer, package, d)
-                case .rewind(let s): drawer.rewind(to: max(origin, drawer.position - Int((s / period).rounded(.up))))
+                case .restart: try begin(drawer, package, d); comparison = Comparison()
+                case .rewind(let s):
+                    drawer.rewind(to: max(origin, drawer.position - Int((s / period).rounded(.up))))
+                    let k = drawer.position - origin
+                    comparison.seconds = Array(comparison.seconds.prefix(k)); comparison.match = Array(comparison.match.prefix(k)); comparison.ended = false
                 case .save(let name, let k):
                     do { k.resume(returning: try save(name, drawer, package, Double(drawer.position - origin) * period)) } catch { k.resume(throwing: error) }
                 }
@@ -149,23 +178,41 @@ public final class PlaySession: @unchecked Sendable {
             // Read the keys as late as possible: just in time to finish before the last chunk's pictures run out.
             let wait = nextShow - drawTime - now() - 0.012
             if wait > 0.001 { HostClock.sleep(untilNanoseconds: HostClock.now() + UInt64(min(wait, period) * 1e9)) }
+            let chunk = drawer.position - origin
+            if let truth, chunk >= truth.controls.count {
+                // the real footage ends here
+                if !comparison.ended { comparison.ended = true; let c = comparison; DispatchQueue.main.async { [weak self] in self?.onComparison?(c) } }
+                nextShow = 0; _ = wake.wait(timeout: .now() + 0.25); continue
+            }
             let t0 = now()
-            let control = input.read(spanSeconds: period, sensitivity: o.mouseSensitivity)
+            let typed = input.read(spanSeconds: period, sensitivity: o.mouseSensitivity), control = truth?.controls[chunk] ?? typed
             let px = drawer.draw(control, steps: o.quality.steps)
             let bytes = px.asData(access: .copy).data
             let stride = drawer.width * drawer.height * 4
             if o.smoothMotion, smooth == nil { smooth = SmoothMotion(width: drawer.width, height: drawer.height) } else if !o.smoothMotion { smooth = nil }
             // each picture, and when smoothing the one halfway to it from the picture before
-            var pictures: [(CVPixelBuffer, Double, Bool)] = []
+            var pictures: [(CVPixelBuffer, Double, Bool, CVPixelBuffer?)] = []
             bytes.withUnsafeBytes { b in
                 for i in 0 ..< n {
                     let p = b.baseAddress! + i * stride
-                    if smooth != nil, let m = smooth?.between(p), let a = m.withUnsafeBytes({ painter?.paint($0.baseAddress!) }) { pictures.append((a, Double(i), false)) }
-                    if let a = painter?.paint(p) { pictures.append((a, Double(i) + (smooth == nil ? 0 : 0.5), true)) }
+                    if smooth != nil, let m = smooth?.between(p), let a = m.withUnsafeBytes({ painter?.paint($0.baseAddress!) }) { pictures.append((a, Double(i), false, nil)) }
+                    let real = truth.flatMap { t in t.frames.withUnsafeBytes { painter?.paint($0.baseAddress! + (chunk * n + i) * stride) } }
+                    if let a = painter?.paint(p) { pictures.append((a, Double(i) + (smooth == nil ? 0 : 0.5), true, real)) }
                 }
             }
             let ready = now(), at = max(ready, nextShow)
-            for (p, i, real) in pictures { shower.add(p, at: at + i * period / Double(n), real: real) }
+            for (p, i, own, real) in pictures { shower.add(p, at: at + i * period / Double(n), own: own, truth: real) }
+            if let truth {
+                let e = bytes.withUnsafeBytes { a in truth.frames.withUnsafeBytes { b in Self.difference(a.baseAddress! + (n - 1) * stride, b.baseAddress! + (chunk * n + n - 1) * stride, drawer.width, drawer.height) } }
+                comparison.seconds.append(Double(chunk + 1) * period); comparison.match.append(max(0, 1 - e / truth.baseline))
+                comparison.held = Set(control.buttons.indices.filter { control.buttons[$0] > 0.2 })
+                // smoothed over a second, so one odd moment doesn't end it
+                let w = max(1, Int(1 / period)), m = comparison.match
+                let lost = m.indices.first { i in i + 1 >= w && m[(i + 1 - w) ... i].reduce(0, +) / Double(w) < 0.5 }
+                comparison.trueSeconds = lost.map { Double($0 + 1 - w) * period } ?? comparison.seconds.last!
+                let c = comparison
+                DispatchQueue.main.async { [weak self] in self?.onComparison?(c) }
+            }
             drawer.settle()
             let late = nextShow > 0 && ready > nextShow
             nextShow = at + period
@@ -203,6 +250,43 @@ public final class PlaySession: @unchecked Sendable {
         }
     }
 
+    /// What really happened after the start, lined up with what the world will draw.
+    private func truth(_ drawer: WorldDrawer, _ d: WorldDefinition) throws -> Truth {
+        guard case .recording(let url, let seconds) = setup.start else { throw WorldModelError.unsupported("Comparing needs to start from a recording.") }
+        let v = try RecordingView(url, picture: d.picture), n = drawer.framesPerChunk, period = Double(n) / d.picture.fps
+        let want = Double(drawer.contextChunks) * period, end = min(max(seconds + v.first, v.first + min(want, v.last - v.first)), v.last), from = max(v.first, end - want)
+        let seen = min(drawer.contextChunks, v.chunks(from: from, framesPerChunk: n)), all = v.chunks(from: from, framesPerChunk: n)
+        let count = min(all - seen, Int(Self.longestComparison / period))
+        guard count > 0 else { throw WorldModelError.noData("The recording ends here. Pick an earlier moment to compare.") }
+        let lag = RecordingView.lag(framesPerChunk: n), size = drawer.width * drawer.height
+        var px = [UInt8](repeating: 255, count: count * n * size * 4)
+        try v.frames(from: from + Double(seen * n - lag) / d.picture.fps, width: drawer.width, height: drawer.height) { i, b in
+            let o = i * size * 4
+            for k in 0 ..< size { px[o + k * 4] = b[k * 3 + 2]; px[o + k * 4 + 1] = b[k * 3 + 1]; px[o + k * 4 + 2] = b[k * 3] }
+            return i + 1 < count * n
+        }
+        // How different two moments far apart in this recording are, as the measure of "nothing alike".
+        var base = 0.0, m = 0.0
+        px.withUnsafeBytes { p in
+            let f = count * n, hop = max(1, f / 12)
+            for i in stride(from: 0, to: f, by: hop) { let j = (i + f / 2) % f; if i != j { base += Self.difference(p.baseAddress! + i * size * 4, p.baseAddress! + j * size * 4, drawer.width, drawer.height); m += 1 } }
+        }
+        return Truth(controls: Array(v.controls(from: from, chunks: seen + count, framesPerChunk: n).dropFirst(seen)), frames: px, count: count, baseline: max(1e-4, base / max(1, m)))
+    }
+
+    /// Mean squared difference of two BGRA pictures seen small (32 × 16 blocks), so tiny shifts don't count as a different place.
+    private static func difference(_ a: UnsafeRawPointer, _ b: UnsafeRawPointer, _ w: Int, _ h: Int) -> Double {
+        let bw = w / 32, bh = h / 16, x = a.assumingMemoryBound(to: UInt8.self), y = b.assumingMemoryBound(to: UInt8.self)
+        var total = 0.0
+        for v in 0 ..< 16 { for u in 0 ..< 32 { for c in 0 ..< 3 {
+            var s = 0
+            for j in Swift.stride(from: 0, to: bh, by: 2) { let row = ((v * bh + j) * w + u * bw) * 4 + c; for i in Swift.stride(from: 0, to: bw, by: 2) { s += Int(x[row + i * 4]) - Int(y[row + i * 4]) } }
+            let e = Double(s) / Double((bh / 2) * (bw / 2)) / 255
+            total += e * e
+        } } }
+        return total / (16 * 32 * 3)
+    }
+
     private func save(_ name: String, _ drawer: WorldDrawer, _ package: WorldPackage, _ played: Double) throws -> SavedMoment {
         let m = SavedMoment(name: name, checkpoint: setup.checkpoint, playedSeconds: played), dir = package.momentFolder(m)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -216,15 +300,15 @@ public final class PlaySession: @unchecked Sendable {
 
 /// Puts pictures on screen at their exact times.
 private final class Shower: @unchecked Sendable {
-    var show: ((CVPixelBuffer, Bool) -> Void)?
+    var show: ((CVPixelBuffer, Bool, CVPixelBuffer?) -> Void)?
     private let cond = NSCondition()
-    private var queue: [(CVPixelBuffer, Double, Bool)] = []
+    private var queue: [(CVPixelBuffer, Double, Bool, CVPixelBuffer?)] = []
     private var done = false
     private var thread: Thread?
 
-    func add(_ p: CVPixelBuffer, at t: Double, real: Bool) {
+    func add(_ p: CVPixelBuffer, at t: Double, own: Bool, truth: CVPixelBuffer?) {
         cond.lock()
-        queue.append((p, t, real))
+        queue.append((p, t, own, truth))
         if thread == nil {
             let th = Thread { [self] in loop() }
             th.name = "WorldTrainer pictures"; th.qualityOfService = .userInteractive
@@ -247,7 +331,7 @@ private final class Shower: @unchecked Sendable {
             cond.lock()
             let next = !queue.isEmpty && queue[0].1 == t ? queue.removeFirst() : nil
             cond.unlock()
-            if let next { show?(next.0, next.2) }
+            if let next { show?(next.0, next.2, next.3) }
         }
     }
 }

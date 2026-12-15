@@ -16,6 +16,21 @@ enum PlayTest {
         print(u.path)
     }
 
+    /// Replays a recording's keys in the world next to the real footage, and prints how long it stays true.
+    static func compare(world: String, recording: String, at: Double, steps: Int, pretrained: URL) async throws {
+        var o = PlayOptions(); o.quality = steps == 2 ? .fast : steps == 3 ? .balanced : .full; o.seed = 1
+        let s = PlaySession(.init(world: URL(fileURLWithPath: world), start: .recording(URL(fileURLWithPath: recording), seconds: at), options: o, pretrainedRoot: pretrained, compares: true))
+        var last = PlaySession.Comparison(), failed = false, real = 0
+        s.onReal = { _ in real += 1 }
+        s.onPhase = { if case .failed(let m) = $0 { print("failed:", m); failed = true } }
+        s.onComparison = { last = $0 }
+        s.start()
+        while !last.ended, !failed { try await Task.sleep(for: .milliseconds(100)) }
+        let m = last.match
+        print(String(format: "stays true for %.1f s of %.1f, %d real pictures; match at", last.trueSeconds, last.seconds.last ?? 0, real), stride(from: 3, to: m.count, by: 8).map { String(format: "%.0fs %.2f", last.seconds[$0], m[$0]) }.joined(separator: "  "))
+        s.stop(); try await Task.sleep(for: .seconds(1))
+    }
+
     /// Plays a world without a window: holds the given keys in turn, optionally records, prints the pace.
     static func run(world: String, recording: String, at: Double, seconds: Double, keys: [String], record: PlayRecordingKind?, out: String, steps: Int, pretrained: URL) async throws {
         var o = PlayOptions()
