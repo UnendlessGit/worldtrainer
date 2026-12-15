@@ -105,6 +105,10 @@ struct StoredSettings: Codable {
     /// On-screen keys while playing.
     var showsKeys = true
     var recordKind = PlayRecordingKind.video
+    /// Play opens as a window of its own, which other apps (AgentTrainer) can play in.
+    var playsInWindow = false
+    /// How wide that window was last, in points.
+    var gameWindowWidth = 1148.0
     /// Where play is saved (nil = the defaults in `AppSettings`).
     var videoFolder: String?
     var recordingFolder: String?

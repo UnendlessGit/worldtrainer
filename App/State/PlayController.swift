@@ -43,6 +43,22 @@ final class PlayController {
     var errorMessage: String?
     struct Notice: Equatable { let id = UUID(); let text: String; let symbol: String }
 
+    // MARK: Compare
+
+    /// This session plays a recording's own keys next to what really happened.
+    private(set) var comparing = false
+    private(set) var comparison = PlaySession.Comparison()
+    /// Whether the compared recording was used for training (nil = the world may never have met it).
+    private(set) var comparesTrained = false
+    /// The real pictures while comparing.
+    @ObservationIgnored let realFrames = FrameSink()
+
+    // MARK: Its own window
+
+    /// This session plays in a window of its own.
+    private(set) var inWindow = false
+    @ObservationIgnored private var gameWindow: GameWindow?
+
     @ObservationIgnored let frames = FrameSink()
     @ObservationIgnored private(set) var session: PlaySession?
     /// The last session until its graphics memory is free again; two worlds at once wouldn't fit well.
@@ -71,6 +87,7 @@ final class PlayController {
         guard isActive, let w = playing else { return nil }
         switch phase {
         case .loading: return "Opening \(w.name)"
+        case .playing where comparing: return "Comparing \(w.name)"
         case .paused: return "\(w.name) paused"
         default: return "Playing \(w.name)"
         }
@@ -100,18 +117,25 @@ final class PlayController {
 
     /// New random moments from the world's recordings (real play only, never left-out parts).
     func shuffle() {
-        guard let w = world else { suggestions = []; return }
+        guard let w = world else { suggestions = []; heldOut = []; return }
         let recs = library.recordings(for: w.definition).filter { $0.meta.duration > 3 }
         let id = w.id
+        heldOut = Set(training.data(for: w.definition).heldOut.map(\.url))
         guard !recs.isEmpty else { suggestions = []; return }
         // Longer recordings come up more often: every second of footage is as likely as any other.
-        var picks: [(LibraryRecording, Double)] = []
-        let total = recs.reduce(0) { $0 + $1.meta.duration }
-        for _ in 0 ..< 12 {
-            var t = Double.random(in: 0 ..< total)
-            for r in recs { if t < r.meta.duration { picks.append((r, min(max(0.5, t), r.meta.duration - 2))); break }; t -= r.meta.duration }
+        func pick(_ n: Int, _ recs: [LibraryRecording]) -> [(LibraryRecording, Double)] {
+            let total = recs.reduce(0) { $0 + $1.meta.duration }
+            guard total > 0 else { return [] }
+            return (0 ..< n).compactMap { _ in
+                var t = Double.random(in: 0 ..< total)
+                for r in recs { if t < r.meta.duration { return (r, min(max(0.5, t), max(0.5, r.meta.duration - 2))) }; t -= r.meta.duration }
+                return nil
+            }
         }
-        let chosen = picks
+        // A third of them from recordings the world never learned from, first: the fair place to compare.
+        // They leave some footage after them, so there is something to compare with.
+        let fair = pick(4, recs.filter { heldOut.contains($0.url) }).map { r, t in (r, min(t, max(0.5, r.meta.duration - 12))) }
+        let chosen = fair + pick(12 - fair.count, recs)
         Task {
             let moments = await Task.detached(priority: .userInitiated) {
                 chosen.map { r, t -> StartMoment in
@@ -125,10 +149,18 @@ final class PlayController {
             // A moment picked by hand (from the Library) stays first.
             var keep: [StartMoment] = []
             if let s = start, case .recording(let u, _) = s, library.byURL[u] != nil, !suggestions.contains(s) { keep = [s] }
-            suggestions = Array((keep + moments).prefix(12))
+            // The same moment twice would be one tile short.
+            var seen = Set<StartMoment>()
+            suggestions = Array((keep + moments).filter { seen.insert($0).inserted }.prefix(12))
             if start == nil { start = suggestions.first }
         }
     }
+
+    /// Recordings of the chosen world that training holds out.
+    private(set) var heldOut: Set<URL> = []
+
+    /// The recording the chosen start is in.
+    var startedRecording: LibraryRecording? { if case .recording(let u, _)? = start { library.byURL[u] } else { nil } }
 
     /// Library › Play from here.
     func choose(recording: URL, at seconds: Double, in world: WorldEntry) {
@@ -171,7 +203,16 @@ final class PlayController {
 
     func toggle() { if isActive { Task { await stop() } } else { play() } }
 
-    func play(recording: Bool = false) {
+    /// Why the chosen moment can't be compared (nil = it can).
+    var compareBlocked: String? {
+        if let b = blocked { return b }
+        guard case .recording(_, let t)? = start, let r = startedRecording else { return "Comparing needs a moment from a recording." }
+        return r.meta.duration - t < 2 ? "The recording ends right after this moment. Pick an earlier one." : nil
+    }
+
+    func compare() { if compareBlocked == nil { play(comparing: true) } }
+
+    func play(recording: Bool = false, comparing: Bool = false) {
         guard !isActive, blocked == nil, let w = world, let s = start else { return }
         if case .recording(let u, _) = s, !FileManager.default.fileExists(atPath: u.path) {
             errorMessage = "That recording is no longer in the Library. Choose another place to start."
@@ -179,6 +220,10 @@ final class PlayController {
             return
         }
         errorMessage = nil; notice = nil; lastRecording = nil
+        self.comparing = comparing
+        comparison = PlaySession.Comparison()
+        if comparing, case .recording(let u, _) = s { comparesTrained = !heldOut.contains(u) && library.recordings(for: w.definition).contains { $0.url == u } }
+        inWindow = settings.stored.playsInWindow && !comparing
         stats = PlayStats()
         aspect = w.definition.facts?.aspect ?? 1.6
         playing = w
@@ -186,16 +231,22 @@ final class PlayController {
         if training.isActive, training.phase != .paused, settings.stored.pausesTrainingWhilePlaying { training.pause(); pausedTraining = true }
         activity = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .latencyCritical], reason: "Playing inside a world")
         frames.clear()
+        realFrames.clear()
         showStill(s, w)
         phase = .loading("Opening the world")
-        let ses = PlaySession(.init(world: w.url, start: s, options: options, pretrainedRoot: settings.paths.pretrainedRoot))
+        if inWindow { openWindow(w) }
+        let ses = PlaySession(.init(world: w.url, start: s, options: options, pretrainedRoot: settings.paths.pretrainedRoot, compares: comparing))
         session = ses
         ses.onFrame = { [frames] pb in frames.show(pb) }
+        if comparing {
+            ses.onReal = { [realFrames] pb in realFrames.show(pb) }
+            ses.onComparison = { [weak self, weak ses] c in MainActor.assumeIsolated { if let self, let ses, ses === self.session { self.comparison = c } } }
+        }
         ses.onPhase = { [weak self, weak ses] p in MainActor.assumeIsolated { if let self, let ses, ses === self.session { self.sessionPhase(p) } } }
-        ses.onStats = { [weak self, weak ses] s in MainActor.assumeIsolated { if let self, let ses, ses === self.session { self.stats = s; if self.aspect != ses.aspect { self.aspect = ses.aspect } } } }
+        ses.onStats = { [weak self, weak ses] s in MainActor.assumeIsolated { if let self, let ses, ses === self.session { self.stats = s; self.shape(ses.aspect) } } }
         Task {
             await waitUntilClosed()
-            if session === ses { running = true; frames.open(); ses.start() }
+            if session === ses { running = true; frames.open(); realFrames.open(); ses.start() }
         }
     }
 
@@ -206,7 +257,7 @@ final class PlayController {
             case .recording(let u, let t): await StartPictures.image(recording: u, seconds: t, maxWidth: 1280)
             case .saved(let u): await Task.detached { NSImage(contentsOf: u.appendingPathComponent("image.jpg"))?.cgImage(forProposedRect: nil, context: nil, hints: nil) }.value
             }
-            if case .loading = phase, !frames.hasFrames { frames.show(img) }
+            if case .loading = phase, !frames.hasFrames { frames.show(img); if comparing { realFrames.show(img) } }
         }
     }
 
@@ -214,7 +265,7 @@ final class PlayController {
         switch p {
         case .playing:
             phase = .playing
-            if let a = session?.aspect { aspect = a }
+            if let a = session?.aspect { shape(a) }
             if recordWhenPlaying { recordWhenPlaying = false; startRecording() }
         case .failed(let m):
             finish(); closing = nil
@@ -251,7 +302,8 @@ final class PlayController {
     private func finish() {
         letGo()
         recordingSince = nil; recordingKind = nil; recordWhenPlaying = false
-        frames.close()
+        frames.close(); realFrames.close()
+        gameWindow?.close(); gameWindow = nil
         if let s = session, running {
             closing = s
             s.onPhase = { [weak self, weak s] p in MainActor.assumeIsolated { if !p.isActive, self?.closing === s { self?.closing = nil } } }
@@ -260,6 +312,7 @@ final class PlayController {
         if let a = activity { ProcessInfo.processInfo.endActivity(a); activity = nil }
         phase = .idle
         playing = nil
+        inWindow = false; comparing = false
         if pausedTraining { pausedTraining = false; training.resume() }
         reloadMoments()
     }
@@ -284,7 +337,27 @@ final class PlayController {
         if isCaptured { letGo() } else if isPlaying { pause() } else if isPaused { resume() } else if isActive { Task { await stop() } }
     }
 
-    var usesMouse: Bool { playing?.definition.facts?.usesMouse ?? true }
+    /// While comparing, the recording's keys and mouse drive the world, so yours have nothing to do.
+    var usesMouse: Bool { !comparing && playing?.definition.facts?.usesMouse ?? true }
+
+    // MARK: Its own window
+
+    private func openWindow(_ w: WorldEntry) {
+        let g = GameWindow(player: self, title: w.name, aspect: aspect, width: settings.stored.gameWindowWidth)
+        g.onClose = { [weak self] in Task { await self?.stop() } }
+        g.onResize = { [weak self] width in self?.settings.stored.gameWindowWidth = width }
+        gameWindow = g
+        g.show()
+    }
+
+    private func shape(_ a: Double) {
+        guard a > 0, a != aspect else { return }
+        aspect = a
+        gameWindow?.setAspect(a)
+    }
+
+    /// Brings the world's window to the front, ready for AgentTrainer (or you) to play in.
+    func showWindow() { gameWindow?.show() }
 
     // MARK: Moments, recording
 
@@ -373,6 +446,16 @@ final class PlayController {
         recordingKind = recording ? .video : nil
         snapshotHeld = held
     }
+    /// Snapshot-only: comparing, with made-up results.
+    func previewForSnapshot(comparing c: PlaySession.Comparison, real: CGImage?, trained: Bool) {
+        comparing = true; comparison = c; comparesTrained = trained
+        realFrames.show(real)
+    }
+
+    /// Snapshot-only: the world in its own window.
+    func previewWindowForSnapshot(_ w: WorldEntry) -> NSWindow? { inWindow = true; openWindow(w); return gameWindow?.window }
+
     @ObservationIgnored private var snapshotHeld: Set<Int>?
-    var heldButtons: Set<Int> { snapshotHeld ?? session?.input.heldButtons ?? [] }
+    /// What lights up on the on-screen keys: the recording's keys while comparing, else what is held.
+    var heldButtons: Set<Int> { comparing ? comparison.held : snapshotHeld ?? session?.input.heldButtons ?? [] }
 }

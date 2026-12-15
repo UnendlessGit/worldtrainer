@@ -2,13 +2,14 @@ import SwiftUI
 import WTCore
 
 extension ScratchArchitecture {
-    /// Rough size: attention across the picture and through time plus the wide layers, per block.
-    var parameterEstimate: Double { 12 * Double(layers) * Double(dim * dim) }
+    var parameters: Double { Double(12 * layers + 16) * Double(dim * dim) }
+    /// Widths have to be a multiple of this.
+    static let widthStep = 128
     static let presets: [(name: String, detail: String, arch: ScratchArchitecture)] = [
-        ("Small", "Quick to train and play", .init(dim: 448, layers: 10, heads: 7, context: 32)),
+        ("Small", "Quick to train and play", .init(dim: 384, layers: 10, heads: 6, context: 32)),
         ("Medium", "A good start", .init(dim: 640, layers: 12, heads: 10, context: 32)),
-        ("Large", "For many hours of footage", .init(dim: 832, layers: 14, heads: 13, context: 32)),
-        ("Huge", "Slow, and needs a lot of data", .init(dim: 960, layers: 14, heads: 15, context: 48)),
+        ("Large", "For many hours of footage", .init(dim: 768, layers: 14, heads: 12, context: 32)),
+        ("Huge", "Slow, and needs a lot of data", .init(dim: 1024, layers: 16, heads: 16, context: 32)),
     ]
 }
 
@@ -23,6 +24,11 @@ struct ModelSection: View {
                 NoteBanner(text: "This world starts from another one, so it keeps that world's size. Choose a different starting point in General to change it.", symbol: "lock.fill", color: Theme.text2)
             }
             if def.engine == .waypoint { waypoint } else { scratch }
+        }
+        // A width from before they came in steps of 128.
+        .onAppear {
+            let s = ScratchArchitecture.widthStep
+            if !fixed, def.scratch.dim % s != 0 { def.scratch.dim = max(256, (def.scratch.dim + s / 2) / s * s); def.scratch.heads = def.scratch.dim / 64 }
         }
     }
 
@@ -64,7 +70,7 @@ struct ModelSection: View {
                 SectionLabel("Size")
                 HStack(spacing: 10) {
                     ForEach(ScratchArchitecture.presets, id: \.name) { p in
-                        PresetCard(big: "\(Int((p.arch.parameterEstimate / 1e6).rounded()))M", title: p.name, detail: p.detail,
+                        PresetCard(big: "\(Int((p.arch.parameters / 1e6).rounded()))M", title: p.name, detail: p.detail,
                                    on: def.scratch.dim == p.arch.dim && def.scratch.layers == p.arch.layers, locked: fixed) {
                             let c = def.scratch.context
                             def.scratch = p.arch
@@ -73,9 +79,9 @@ struct ModelSection: View {
                     }
                 }
             }
-            Rows(title: "Shape", footer: "About \(Int((def.scratch.parameterEstimate / 1e6).rounded())) million parameters. Bigger worlds keep more detail but train slower, draw fewer pictures a second and need more footage to be worth it.") {
+            Rows(title: "Shape", footer: "About \(Int((def.scratch.parameters / 1e6).rounded())) million parameters. Bigger worlds keep more detail but train slower, draw fewer pictures a second and need more footage to be worth it.") {
                 Row(title: "Width") {
-                    NumberStepper(value: Binding(get: { def.scratch.dim }, set: { def.scratch.dim = $0; def.scratch.heads = max(1, $0 / 64) }), range: 256 ... 1280, step: 64)
+                    NumberStepper(value: Binding(get: { def.scratch.dim }, set: { def.scratch.dim = $0; def.scratch.heads = max(1, $0 / 64) }), range: 256 ... 1280, step: ScratchArchitecture.widthStep)
                 }
                 Row(title: "Layers") { NumberStepper(value: $def.scratch.layers, range: 4 ... 24) }
             }

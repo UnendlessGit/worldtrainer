@@ -20,10 +20,10 @@ struct CheckpointsSection: View {
                 }
             } else {
                 let playing = entry.playCheckpoint?.name
-                if entry.playCheckpoint?.stillLearning == true {
+                if entry.stillLearning(entry.playCheckpoint) {
                     NoteBanner(text: CheckpointInfo.stillLearningNote + " Go on training: practising comes right after learning the game.", symbol: "hourglass")
                 }
-                Rows(footer: "Play uses the best one unless you choose another. Deleted checkpoints go to the Trash.") {
+                Rows(footer: "Play uses the best one unless you choose another. The long-play score says how far it drifts from the real game in ten seconds on its own: 0 is identical, 1 is two random moments. Deleted checkpoints go to the Trash.") {
                     ForEach(entry.checkpoints) { c in row(c, used: c.name == playing) }
                 }
                 HStack(spacing: 8) {
@@ -51,7 +51,7 @@ struct CheckpointsSection: View {
                 HStack(spacing: 10) {
                     Text(c.label).font(Theme.font(14, .semibold)).foregroundStyle(c.isBest ? Theme.live : Theme.text)
                     if used { Pill(text: "Used by Play") }
-                    if c.stillLearning { Pill(text: "Still learning", color: Theme.warning).help(CheckpointInfo.stillLearningNote) }
+                    if entry.stillLearning(c) { Pill(text: "Still learning", color: Theme.warning).help(CheckpointInfo.stillLearningNote) }
                 }
                 Text(detail(c)).font(Theme.font(12)).monospacedDigit().foregroundStyle(Theme.muted).lineLimit(1)
             }
@@ -68,7 +68,7 @@ struct CheckpointsSection: View {
 
     private func detail(_ c: CheckpointInfo) -> String {
         var p: [String] = []
-        if let h = c.heldOut, h.isFinite { p.append(String(format: "held-out %.4f", h)) }
+        if let h = c.heldOut, h.isFinite { p.append(String(format: "long-play score %.3f", h)) }
         p.append(c.date.formatted(date: .abbreviated, time: .shortened))
         if let b = sizes[c.name] { p.append(b.bytesText) }
         return p.joined(separator: " · ")

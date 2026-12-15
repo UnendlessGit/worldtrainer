@@ -23,7 +23,7 @@ struct TrainingView: View {
                             HStack(alignment: .top, spacing: 22) {
                                 VStack(spacing: 22) {
                                     PreviewCard(app: app, entry: entry)
-                                    ChartCard(history: tc.history, bestStep: entry.best?.step)
+                                    ChartCard(history: tc.history, stage: stage(entry))
                                     DataSummary(app: app, entry: entry)
                                 }
                                 .frame(maxWidth: .infinity)
@@ -113,16 +113,22 @@ struct TrainingView: View {
 
     // MARK: Stats strip
 
-    /// Steps a run would take now (before one starts).
-    private func plannedSteps(_ e: WorldEntry) -> Int {
-        let d = e.definition
-        return d.training.steps > 0 ? d.training.steps : WorldTraining.automaticSteps(seconds: tc.data(for: d).seconds, clipSeconds: d.clipSeconds, engine: d.engine)
+    /// What a run would do now (before one starts).
+    private func plan(_ e: WorldEntry) -> RunPlan { tc.plan(e.definition) }
+
+    /// The stage whose numbers are shown: the running one, else the one training ended in.
+    private func stage(_ e: WorldEntry) -> TrainingPhase {
+        if tc.isTraining(e.id), let s = tc.stage, s != .preparing { return s }
+        return tc.history.lastStage
     }
 
     private func stats(_ entry: WorldEntry) -> some View {
         let h = tc.history, p = h.last
-        let best = entry.best
-        let total = p?.totalSteps ?? plannedSteps(entry)
+        let stage = stage(entry)
+        // Sharpening has no checks of its own: what counts then is still how well it plays.
+        let scored = stage == .picture ? .selfPlay : stage
+        let best = h.best(in: scored)
+        let total = p?.totalSteps ?? plan(entry).total
         let step = p?.step ?? entry.trainedSteps
         return HStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 10) {
@@ -137,18 +143,18 @@ struct TrainingView: View {
                     }
                 }
                 .frame(height: 4)
-                Text(timeLeft(entry).map { "steps · \($0) left" } ?? "steps").font(Theme.font(12)).foregroundStyle(Theme.muted)
+                Text(timeLeft(entry).map { "steps · \($0) left" } ?? (p == nil ? tc.duration(entry.definition).map { "steps · \($0)" } : nil) ?? "steps").font(Theme.font(12)).foregroundStyle(Theme.muted)
             }
             .padding(22).frame(maxWidth: .infinity, alignment: .leading)
             divider
             BigStat(value: p.map { Self.short($0.gameSecondsPerSecond) } ?? "–", caption: p.map { String(format: "game-seconds / s · %.2f s per step", $0.secondsPerStep) } ?? "game-seconds learned per second", size: 38)
                 .padding(22).frame(maxWidth: .infinity, alignment: .leading)
             divider
-            BigStat(value: h.loss.last.map { String(format: "%.4f", $0.value) } ?? "–", caption: p.map { String(format: "training loss · lr %.1e", $0.learningRate) } ?? "training loss", size: 38)
+            BigStat(value: h.lastLoss.map { String(format: "%.4f", $0) } ?? "–", caption: p.map { String(format: "training loss · lr %.1e", $0.learningRate) } ?? "training loss", size: 38)
                 .padding(22).frame(maxWidth: .infinity, alignment: .leading)
             divider
-            BigStat(value: (best?.heldOut ?? h.best?.heldOut).map { String(format: "%.4f", $0) } ?? "–",
-                    caption: (best?.step ?? h.best?.step).map { "best held-out · step \($0.formatted())" } ?? "best held-out", size: 38, color: best == nil && h.best == nil ? Theme.text : Theme.live)
+            BigStat(value: best.map { String(format: scored == .selfPlay ? "%.3f" : "%.4f", $0.heldOut) } ?? "–",
+                    caption: (scored == .selfPlay ? "best long-play score" : "best held-out error") + (best.map { " · step \($0.step.formatted())" } ?? ""), size: 38, color: best == nil ? Theme.text : Theme.live)
                 .padding(22).frame(maxWidth: .infinity, alignment: .leading)
         }
         .background(Theme.surface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
@@ -158,8 +164,8 @@ struct TrainingView: View {
 
     private func timeLeft(_ e: WorldEntry) -> String? {
         if tc.isTraining(e.id) { return tc.secondsLeft?.roughDuration }
-        guard isElsewhere(e), let p = tc.history.last, let s = tc.history.secondsPerStep else { return nil }
-        return (Double(max(0, p.totalSteps - p.step)) * s).roughDuration
+        guard isElsewhere(e), let p = tc.history.last, let s = tc.history.secondsPerStep(in: p.stage) else { return nil }
+        return TrainingController.secondsLeft(p, now: s, e.definition, history: tc.history)?.roughDuration
     }
 
     static func short(_ v: Double) -> String { v >= 100 ? String(format: "%.0f", v) : v >= 10 ? String(format: "%.1f", v) : String(format: "%.2f", v) }
@@ -299,7 +305,9 @@ struct LastCheckCard: View {
     let history: [WorldMetrics]
 
     var body: some View {
-        let before = history.dropLast().last
+        // Only checks of the same stage can be compared with each other.
+        let long = metrics.stage == .selfPlay
+        let before = history.dropLast().last { $0.stage == metrics.stage }
         Panel {
             VStack(alignment: .leading, spacing: 14) {
                 HStack {
@@ -308,20 +316,37 @@ struct LastCheckCard: View {
                     Text("step \(metrics.step.formatted())").font(Theme.font(12)).foregroundStyle(Theme.muted)
                 }
                 LazyVGrid(columns: [GridItem(.flexible(), spacing: 10, alignment: .top), GridItem(.flexible(), spacing: 10, alignment: .top)], spacing: 14) {
-                    metric("Held-out", String(format: "%.4f", metrics.heldOut), "Error on recordings it never saw. Lower is better\(trend(metrics.heldOut, before?.heldOut)).")
+                    if long {
+                        metric("Long-play score", String(format: "%.3f", metrics.heldOut), "Ten seconds on its own. 0 is identical to the real game, 1 is two random moments\(trend(metrics.heldOut, before?.heldOut)).")
+                    } else {
+                        metric("Next pictures", String(format: "%.4f", metrics.heldOut), "Error on recordings it never saw. Lower is better\(trend(metrics.heldOut, before?.heldOut)).")
+                    }
                     metric("Listens to keys", String(format: "%.2f×", metrics.controlUse), controlNote, color: metrics.controlUse < 1.05 ? Theme.warning : Theme.text)
                     if let l = metrics.liveliness {
                         metric("Liveliness", "\(Int((l * 100).rounded()))%", l < 0.7 ? "The picture washes out in long play." : l > 1.35 ? "Busier than the real game in long play." : "Stays as lively as the real game.", color: l < 0.7 ? Theme.warning : Theme.text)
                     }
-                    ForEach(metrics.longPlay, id: \.seconds) { h in
-                        metric("After \(Self.seconds(h.seconds))", String(format: "%.3f", h.error), "Picture error when it plays on its own.")
+                }
+                if !metrics.longPlay.isEmpty {
+                    VStack(alignment: .leading, spacing: 7) {
+                        Text("Difference from the real game over time").font(Theme.font(12, .medium)).foregroundStyle(Theme.text2)
+                        ForEach(metrics.longPlay, id: \.seconds) { h in
+                            HStack(spacing: 10) {
+                                Text(Self.seconds(h.seconds)).font(Theme.font(12)).monospacedDigit().foregroundStyle(Theme.muted).frame(width: 44, alignment: .leading)
+                                GeometryReader { g in
+                                    ZStack(alignment: .leading) { Capsule().fill(Theme.track); Capsule().fill(Theme.text).frame(width: max(3, g.size.width * (h.error.isFinite ? min(1, max(0, h.error)) : 1))) }
+                                }
+                                .frame(height: 4)
+                                Text(String(format: "%.2f", h.error)).font(Theme.font(12, .medium)).monospacedDigit().foregroundStyle(Theme.text2).frame(width: 36, alignment: .trailing)
+                            }
+                        }
+                        Text("0 is the same picture, 1 is as different as two random moments.").font(Theme.font(11)).foregroundStyle(Theme.faint).fixedSize(horizontal: false, vertical: true)
                     }
                 }
             }
         }
     }
 
-    static func seconds(_ s: Double) -> String { s == s.rounded() ? "\(Int(s)) s" : String(format: "%.1f s", s) }
+    static func seconds(_ s: Double) -> String { s < 0.95 ? String(format: "%.2g s", s) : abs(s - s.rounded()) < 0.05 ? "\(Int(s.rounded())) s" : String(format: "%.1f s", s) }
 
     private func trend(_ now: Double, _ before: Double?) -> String {
         guard let b = before, b.isFinite, now.isFinite else { return "" }
@@ -383,7 +408,7 @@ struct CheckpointsCard: View {
                     }
                     .padding(.horizontal, 10).padding(.vertical, 8)
                 }
-                if entry.playCheckpoint?.stillLearning == true {
+                if entry.stillLearning(entry.playCheckpoint) {
                     Text(CheckpointInfo.stillLearningNote).font(Theme.font(12)).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
                         .padding(.horizontal, 10).padding(.top, 4).padding(.bottom, 4)
                 }
@@ -397,7 +422,7 @@ struct CheckpointsCard: View {
 
     private func subtitle(_ c: CheckpointInfo) -> String {
         var p: [String] = []
-        if let h = c.heldOut, h.isFinite { p.append(String(format: "held-out %.4f", h)) }
+        if let h = c.heldOut, h.isFinite { p.append(String(format: "score %.3f", h)) }
         p.append(c.date.formatted(.relative(presentation: .named)))
         return p.joined(separator: " · ")
     }

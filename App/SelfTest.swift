@@ -14,6 +14,8 @@ enum SelfTest {
 
     @MainActor static func runIfRequested(app: AppModel) async {
         if let name = LaunchMode.value("--selftest-play") { await play(app, world: name) }
+        if let name = LaunchMode.value("--selftest-window") { await window(app, world: name) }
+        if let name = LaunchMode.value("--selftest-compare") { await compare(app, world: name) }
         if let name = LaunchMode.value("--selftest-train") { await train(app, world: name) }
         guard LaunchMode.has("--selftest-app") else { return }
         split()
@@ -45,6 +47,7 @@ enum SelfTest {
         app.settings.stored.videoFolder = out.appendingPathComponent("Videos").path
         app.settings.stored.recordingFolder = out.appendingPathComponent("Recordings").path
         app.settings.stored.recordKind = .video
+        if LaunchMode.value("--smooth") != nil { app.settings.stored.play.smoothMotion = true }
         NSApp.activate(); window.makeKeyAndOrderFront(nil)
         p.selectedWorldID = w.id
         app.tab = .play
@@ -128,6 +131,119 @@ enum SelfTest {
         exit(failures == 0 ? 0 : 1)
     }
 
+    @MainActor private static func wait(_ s: Double, _ ok: @MainActor () -> Bool) async -> Bool {
+        let end = Date().addingTimeInterval(s)
+        while Date() < end { if ok() { return true }; try? await Task.sleep(for: .milliseconds(30)) }
+        return ok()
+    }
+
+    @MainActor private static func ready(_ app: AppModel, _ name: String) async -> WorldEntry {
+        _ = await wait(20) { app.library.loaded && NSApp.windows.contains { $0.isVisible && $0.styleMask.contains(.titled) } }
+        guard let w = app.worlds.worlds.first(where: { $0.name == name }) else { print("no such world"); exit(1) }
+        app.player.selectedWorldID = w.id
+        app.tab = .play
+        _ = await wait(10) { app.player.start != nil }
+        return w
+    }
+
+    @MainActor private static func end() -> Never {
+        print(failures == 0 ? "all passed" : "\(failures) failed")
+        exit(failures == 0 ? 0 : 1)
+    }
+
+    /// `--selftest-window <world> --worlds-root <scratch>`: the world in its own window, played by events
+    /// that carry another app's mark, as AgentTrainer posts them, and by a person's.
+    @MainActor private static func window(_ app: AppModel, world name: String) async {
+        _ = await ready(app, name)
+        let p = app.player
+        app.settings.stored.playsInWindow = true; app.settings.stored.gameWindowWidth = 1148
+        p.play()
+        check(p.inWindow, "opens a window of its own")
+        check(await wait(240) { p.isPlaying || p.errorMessage != nil } && p.isPlaying, "plays \(p.errorMessage ?? "")")
+        guard p.isPlaying, let input = p.session?.input, let g = NSApp.windows.first(where: { $0.title == name && $0.isVisible }) else { exit(1) }
+        let picture = NSSize(width: g.frame.width, height: g.frame.height - GameWindow.barHeight)
+        check(abs(picture.width - 1148) < 1.5 && abs(picture.width / picture.height - p.aspect) < 0.01, "\(Int(picture.width)) × \(Int(picture.height)) points of picture, shape \(String(format: "%.3f", p.aspect)), under a 28-point bar")
+        let small = g.delegate?.windowWillResize?(g, to: NSSize(width: 700, height: g.frame.height)) ?? .zero
+        check(abs(700 / (small.height - GameWindow.barHeight) - p.aspect) < 0.01, "resizing keeps the shape")
+        app.tab = .library
+        try? await Task.sleep(for: .seconds(0.5))
+        check(p.isPlaying, "goes on while another tab is open")
+        p.showWindow()
+        _ = await wait(3) { g.isKeyWindow }
+        guard g.isKeyWindow else { print("note  the window can't come to the front now: input skipped"); await p.stop(); await p.waitUntilClosed(); end() }
+        let middle = NSPoint(x: g.frame.width / 2, y: g.frame.height / 2)
+        // posted: the mark AgentTrainer's events carry. `dx`: what a camera move reports.
+        func send(_ e: NSEvent?, posted: Bool, dx: Double = 0) {
+            guard let c = e?.cgEvent?.copy() else { return }
+            if posted { c.setIntegerValueField(.eventSourceUserData, value: 0x4154) }
+            if dx != 0 { c.setIntegerValueField(.mouseEventDeltaX, value: Int64(dx)); c.setDoubleValueField(.mouseEventDeltaX, value: dx) }
+            if let n = NSEvent(cgEvent: c) { NSApp.postEvent(n, atStart: false) }
+        }
+        func key(_ code: UInt16, _ down: Bool, posted: Bool) {
+            send(NSEvent.keyEvent(with: down ? .keyDown : .keyUp, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: g.windowNumber, context: nil,
+                                  characters: "w", charactersIgnoringModifiers: "w", isARepeat: false, keyCode: code), posted: posted)
+        }
+        func mouse(_ t: NSEvent.EventType, posted: Bool, dx: Double = 0, at: NSPoint? = nil) {
+            send(NSEvent.mouseEvent(with: t, location: at ?? middle, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: g.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1), posted: posted, dx: dx)
+        }
+        var moved = 0.0
+        input.onEvent = { e in if e.kind == .mouseMove { DispatchQueue.main.async { moved += Double(e.dx) } } }
+        key(0x0D, true, posted: true)
+        check(await wait(2) { input.heldButtons == [87] }, "an agent's W goes through")
+        mouse(.leftMouseDown, posted: true)
+        check(await wait(2) { input.heldButtons == [87, 1] } && !p.isCaptured, "its click too, without taking your mouse")
+        mouse(.leftMouseUp, posted: true); key(0x0D, false, posted: true)
+        check(await wait(2) { input.heldButtons.isEmpty }, "and both let go")
+        mouse(.mouseMoved, posted: true, dx: 25)
+        check(await wait(2) { moved == 25 }, "its camera moves count without the mouse being held (\(moved))")
+        mouse(.mouseMoved, posted: true, dx: 25, at: NSPoint(x: middle.x, y: g.frame.height - 10))
+        try? await Task.sleep(for: .seconds(0.3))
+        check(moved == 25, "but not over the title bar")
+        key(0x35, true, posted: true); key(0x35, false, posted: true)
+        try? await Task.sleep(for: .seconds(0.3))
+        check(p.isPlaying, "an agent's Esc doesn't pause the world")
+        if p.usesMouse {
+            mouse(.leftMouseDown, posted: false)
+            check(await wait(2) { p.isCaptured && input.heldButtons == [1] }, "your click counts and takes the mouse")
+            mouse(.leftMouseUp, posted: false)
+            key(0x35, true, posted: false)
+            check(await wait(2) { !p.isCaptured && p.isPlaying }, "Esc lets it go")
+        }
+        key(0x35, true, posted: false)
+        check(await wait(2) { p.isPaused }, "Esc again pauses")
+        p.resume()
+        g.performClose(nil)
+        check(await wait(10) { !p.isActive }, "closing the window stops the world")
+        await p.waitUntilClosed()
+        check(!MouseCapture.shared.isOn && !g.isVisible, "and everything is put back")
+        end()
+    }
+
+    /// `--selftest-compare <world> --worlds-root <scratch> --out <scratch>`: real and world side by side.
+    @MainActor private static func compare(_ app: AppModel, world name: String) async {
+        _ = await ready(app, name)
+        let p = app.player, out = URL(fileURLWithPath: LaunchMode.value("--out") ?? NSTemporaryDirectory(), isDirectory: true)
+        check(p.suggestions.contains { if case .recording(let u, _) = $0 { p.heldOut.contains(u) } else { false } }, "held-out recordings are offered first")
+        if case .recording(let u, _)? = p.start { check(p.heldOut.contains(u), "and the first choice is one") }
+        check(p.compareBlocked == nil, "this moment can be compared (\(p.compareBlocked ?? "yes"))")
+        // Near the end of a recording, so the end comes soon.
+        if let r = p.startedRecording, let w = p.world { p.choose(recording: r.url, at: max(0.5, r.meta.duration - 7), in: w) }
+        p.compare()
+        check(await wait(240) { p.isPlaying || p.errorMessage != nil } && p.isPlaying && p.comparing, "compares \(p.errorMessage ?? "")")
+        guard p.isPlaying else { exit(1) }
+        check(await wait(60) { p.comparison.match.count >= 4 }, "results arrive: \(p.comparison.match.prefix(4).map { String(format: "%.2f", $0) })")
+        check(p.realFrames.shown > 0 && abs(p.realFrames.shown - p.frames.shown) <= 2, "a real picture for every one of the world's (\(p.realFrames.shown), \(p.frames.shown))")
+        if let a = p.realFrames.last { savePNG(a, out.appendingPathComponent("real.png")) }
+        if let b = p.frames.last { savePNG(b, out.appendingPathComponent("world.png")) }
+        check(await wait(180) { p.comparison.ended }, String(format: "ends with the recording: true for %.1f of %.1f s", p.comparison.trueSeconds, p.comparison.seconds.last ?? 0))
+        p.restart()
+        check(await wait(60) { !p.comparison.ended && !p.comparison.match.isEmpty && p.comparison.match.count < 12 }, "Replay starts over")
+        await p.stop()
+        await p.waitUntilClosed()
+        check(!p.isActive && !p.comparing, "Close goes back")
+        end()
+    }
+
     private static func size(_ u: URL?) -> Int { u.flatMap { (try? FileManager.default.attributesOfItem(atPath: $0.path))?[.size] as? Int } ?? 0 }
 
     private static func savePNG(_ pb: CVPixelBuffer, _ u: URL) {
@@ -148,20 +264,36 @@ enum SelfTest {
         check(TrainingController.split(Array(ids.prefix(4)), id: { $0 }, share: 1).train.count >= 2, "never holds out more than half")
     }
 
-    private static func line(_ step: Int, loss: Double = 0.5) -> WorldLogLine {
-        WorldLogLine(progress: WorldProgress(step: step, totalSteps: 50000, runStart: 0, loss: loss, learningRate: 1e-4, secondsPerStep: 1, gameSecondsPerSecond: 4, passes: 1, peakMemoryGB: 20))
+    private static func line(_ step: Int, loss: Double = 0.5, _ phase: TrainingPhase? = nil) -> WorldLogLine {
+        WorldLogLine(progress: WorldProgress(step: step, totalSteps: 50000, runStart: 0, loss: loss, learningRate: 1e-4, secondsPerStep: 1, gameSecondsPerSecond: 4, passes: 1, peakMemoryGB: 20, phase: phase))
     }
 
     @MainActor private static func history() {
         var h = TrainingHistory()
         let t0 = Date()
         h.add((1 ... 50000).map { line($0, loss: 1 / Double($0) + 0.1) })
-        check(h.loss.count == TrainingHistory.chartPoints && h.loss.last?.step == 50000, "50,000 steps thin to \(h.loss.count) points in \(Int(Date().timeIntervalSince(t0) * 1000)) ms")
+        check(h.loss.count == 1 && h.loss[0].points.count == TrainingHistory.chartPoints && h.loss[0].points.last?.step == 50000, "50,000 steps thin to \(h.loss.first?.points.count ?? 0) points in \(Int(Date().timeIntervalSince(t0) * 1000)) ms")
         h.add(WorldMetrics(step: 49000, heldOut: 0.2, controlUse: 1.2, longPlay: [], liveliness: nil))
         h.add([line(30001)])
         check(h.last?.step == 30001 && h.progress.count == 30001 && h.metrics.isEmpty, "going on from an earlier checkpoint drops what came after it")
         h.add(WorldProgress(step: 30002, totalSteps: 50000, runStart: 0, loss: .nan, learningRate: 1e-4, secondsPerStep: 1, gameSecondsPerSecond: 4, passes: 1, peakMemoryGB: 20))
-        check(h.loss.allSatisfy { $0.value.isFinite }, "a broken loss never reaches the chart")
+        check(h.loss.allSatisfy { $0.points.allSatisfy { $0.value.isFinite } }, "a broken loss never reaches the chart")
+        var s = TrainingHistory()
+        s.add((1 ... 100).map { line($0, loss: 0.4, .training) } + (101 ... 130).map { line($0, loss: 9, .selfPlay) } + (131 ... 150).map { line($0, loss: 0.1, .picture) } + (151 ... 200).map { line($0, loss: 0.3, .training) })
+        check(s.loss.map(\.stage) == [.training, .selfPlay, .picture, .training] && s.loss.allSatisfy { r in Set(r.points.map { ($0.value * 1000).rounded() }).count == 1 }, "each stage has its own loss line, and none leaks into another")
+        s.add(WorldMetrics(step: 90, heldOut: 0.08, controlUse: 1.2, longPlay: [], liveliness: nil, phase: .training))
+        s.add(WorldMetrics(step: 120, heldOut: 0.4, controlUse: 1.4, longPlay: [.init(seconds: 1, error: 0.2)], liveliness: 0.9, phase: .selfPlay))
+        s.add(WorldMetrics(step: 130, heldOut: 0.35, controlUse: 1.4, longPlay: [.init(seconds: 1, error: 0.2)], liveliness: 0.9))
+        check(s.best(in: .training)?.step == 90 && s.best(in: .selfPlay)?.step == 130, "each stage has its own best")
+        var t = WorldTraining()
+        let p = RunPlan(steps: 4600, training: t)
+        check(p.learning + p.practising == 4600 && p.sharpening == 1500 && RunPlan(total: p.total, training: t) == p, "a run's stages can be told from its length (\(p.learning), \(p.practising), \(p.sharpening))")
+        let small = RunPlan(steps: 900, training: t)
+        check(abs(RunPlan(total: small.total, training: t).practising - small.practising) <= 1, "also for a short run")
+        t.sharpensPicture = false
+        check(RunPlan(steps: 4600, training: t).seconds(engine: .waypoint).map(\.aboutDuration) == "about 4 hours", "4,600 steps are about 4 hours (\(RunPlan(steps: 4600, training: t).seconds(engine: .waypoint)?.aboutDuration ?? "–"))")
+        let whole = RunPlan(steps: 4600, training: t), full = whole.seconds(engine: .waypoint)!
+        check(whole.seconds(after: whole.learning, engine: .waypoint)! > full * 0.4, "after learning the game, about half the time is still to come")
     }
 
     @MainActor private static func logReader() async {

@@ -32,7 +32,8 @@ struct PlayingView: View {
                     status.opacity(visible && !isLoading ? 1 : 0)
                     Spacer()
                     VStack(alignment: .trailing, spacing: 10) {
-                        recordingChip
+                        // Stays up the whole time, so it is always clear that play is being recorded.
+                        if let since = p.recordingSince { RecordingChip(since: since) }
                         if p.isPlaying, !p.isCaptured { TrainingNote(app: app, overlay: true).opacity(visible ? 1 : 0) }
                     }
                 }
@@ -48,8 +49,18 @@ struct PlayingView: View {
             .padding(.horizontal, 24).padding(.top, p.isPaused ? 66 : 46).padding(.bottom, 24)
             VStack(spacing: 14) {
                 Spacer()
-                if let n = p.notice { noticeView(n) }
-                if !isLoading { bar.opacity(visible ? 1 : 0).allowsHitTesting(visible) }
+                if let n = p.notice { PlayNotice(notice: n) }
+                if !isLoading {
+                    VStack(spacing: 10) {
+                        if p.isPlaying, p.usesMouse {
+                            Text("Click the picture to play with the mouse · Esc lets it go").font(Theme.font(12)).foregroundStyle(Theme.text2)
+                                .padding(.horizontal, 12).padding(.vertical, 5).background(Color.black.opacity(0.62), in: Capsule())
+                                .allowsHitTesting(false)
+                        }
+                        PlayBar(app: app).onHover { overBar = $0 }
+                    }
+                    .opacity(visible ? 1 : 0).allowsHitTesting(visible)
+                }
             }
             .padding(.bottom, 24)
         }
@@ -81,13 +92,7 @@ struct PlayingView: View {
     private func loading(_ m: String) -> some View {
         ZStack {
             Color.black.opacity(0.6)
-            VStack(spacing: 14) {
-                ProgressView().controlSize(.small).tint(Theme.text)
-                Text(p.playing?.name ?? "").displayStyle(26).lineLimit(1)
-                Text(m.hasSuffix("…") ? m : m + "…").font(Theme.font(13)).foregroundStyle(Theme.text2)
-                Button("Cancel") { Task { await p.stop() } }.buttonStyle(.atSmall).keyboardShortcut(.cancelAction).padding(.top, 6)
-            }
-            .padding(24)
+            OpeningNote(name: p.playing?.name ?? "", message: m) { Task { await p.stop() } }
         }
     }
 
@@ -118,24 +123,6 @@ struct PlayingView: View {
         .allowsHitTesting(false)
     }
 
-    /// Stays up the whole time, so it is always clear that play is being recorded.
-    @ViewBuilder private var recordingChip: some View {
-        if let since = p.recordingSince {
-            TimelineView(.periodic(from: since, by: 1)) { ctx in
-                HStack(spacing: 7) {
-                    LiveDot(color: Theme.danger, size: 7)
-                    Text("REC \(ctx.date.timeIntervalSince(since).durationText)").font(Theme.font(12, .bold)).monospacedDigit()
-                }
-                .foregroundStyle(Theme.dangerText)
-                .padding(.horizontal, 11).padding(.vertical, 6)
-                .background(Color.black.opacity(0.62), in: Capsule())
-                .overlay(Capsule().strokeBorder(Theme.danger.opacity(0.4)))
-            }
-            .transition(.opacity.combined(with: .scale(scale: 0.9)))
-            .allowsHitTesting(false)
-        }
-    }
-
     private var keys: some View {
         let c = WorldControls(p.playing?.definition.facts)
         return HStack(alignment: .bottom, spacing: 16) {
@@ -149,50 +136,92 @@ struct PlayingView: View {
         .shadow(color: .black.opacity(0.5), radius: 6)
         .allowsHitTesting(false)
     }
+}
 
-    private func noticeView(_ n: PlayController.Notice) -> some View {
-        Label(n.text, systemImage: n.symbol).font(Theme.font(13, .medium)).foregroundStyle(Theme.text).lineLimit(2)
-            .padding(.horizontal, 14).padding(.vertical, 8)
-            .background(Color.black.opacity(0.72), in: Capsule())
-            .overlay(Capsule().strokeBorder(Theme.hairlineStrong))
-            .id(n.id)
-            .transition(.opacity.combined(with: .move(edge: .bottom)))
-            .allowsHitTesting(false)
-    }
+/// The row of controls for a running world.
+struct PlayBar: View {
+    let app: AppModel
+    /// On a page instead of over the picture.
+    var onPage = false
+    private var p: PlayController { app.player }
 
-    private var bar: some View {
+    var body: some View {
         let st = app.settings.stored
         func key(_ c: PlayCommand) -> String { " (\(st[keyPath: c.path].display))" }
-        return VStack(spacing: 10) {
-            if p.isPlaying, p.usesMouse {
-                Text("Click the picture to play with the mouse · Esc lets it go").font(Theme.font(12)).foregroundStyle(Theme.text2)
-                    .padding(.horizontal, 12).padding(.vertical, 5).background(Color.black.opacity(0.62), in: Capsule())
-                    .allowsHitTesting(false)
-            }
-            HStack(spacing: 4) {
-                BarButton(symbol: p.isPaused ? "play.fill" : "pause.fill", label: p.isPaused ? "Resume" : "Pause", help: (p.isPaused ? "Resume" : "Pause") + key(.pause), prominent: true) { p.togglePause() }
-                BarButton(symbol: "arrow.counterclockwise", label: "Restart", help: "Back to where you began" + key(.restart)) { p.restart() }
-                BarButton(symbol: "gobackward.5", label: "Go back 5 seconds", help: "Go back 5 seconds" + key(.rewind)) { p.rewind() }
-                BarButton(symbol: "bookmark", label: "Save this moment", help: "Save this moment, to play from it again" + key(.saveMoment)) { p.saveMoment() }
-                split
-                BarButton(symbol: p.isRecording ? "stop.circle.fill" : "record.circle", label: p.isRecording ? "Stop recording" : "Record", help: (p.isRecording ? "Stop and save the recording" : "Record your play") + key(.record), color: Theme.dangerText) { p.toggleRecording() }
-                    .disabled(p.savingRecording)
-                split
-                Segmented(options: PlayQuality.allCases.map { ($0, $0.title) }, selection: Binding(get: { p.options.quality }, set: { p.options.quality = $0 }), compact: true)
-                    .help("How much time the world takes for each picture" + key(.quality))
-                split
-                BarButton(symbol: "keyboard", label: st.showsKeys ? "Hide the keys" : "Show the keys", help: (st.showsKeys ? "Hide" : "Show") + " the on-screen keys" + key(.keys), color: st.showsKeys ? Theme.text : Theme.muted) { app.settings.stored.showsKeys.toggle() }
+        return HStack(spacing: 4) {
+            BarButton(symbol: p.isPaused ? "play.fill" : "pause.fill", label: p.isPaused ? "Resume" : "Pause", help: (p.isPaused ? "Resume" : "Pause") + key(.pause), prominent: true) { p.togglePause() }
+            BarButton(symbol: "arrow.counterclockwise", label: "Restart", help: "Back to where you began" + key(.restart)) { p.restart() }
+            BarButton(symbol: "gobackward.5", label: "Go back 5 seconds", help: "Go back 5 seconds" + key(.rewind)) { p.rewind() }
+            BarButton(symbol: "bookmark", label: "Save this moment", help: "Save this moment, to play from it again" + key(.saveMoment)) { p.saveMoment() }
+            split
+            BarButton(symbol: p.isRecording ? "stop.circle.fill" : "record.circle", label: p.isRecording ? "Stop recording" : "Record", help: (p.isRecording ? "Stop and save the recording" : p.comparing ? "Record the world's side" : "Record your play") + key(.record), color: Theme.dangerText) { p.toggleRecording() }
+                .disabled(p.savingRecording)
+            split
+            Segmented(options: PlayQuality.allCases.map { ($0, $0.title) }, selection: Binding(get: { p.options.quality }, set: { p.options.quality = $0 }), compact: true)
+                .help("How much time the world takes for each picture" + key(.quality))
+            split
+            if !onPage {
+                if !p.comparing { BarButton(symbol: "keyboard", label: st.showsKeys ? "Hide the keys" : "Show the keys", help: (st.showsKeys ? "Hide" : "Show") + " the on-screen keys" + key(.keys), color: st.showsKeys ? Theme.text : Theme.muted) { app.settings.stored.showsKeys.toggle() } }
                 BarButton(symbol: "arrow.up.left.and.arrow.down.right", label: "Full screen", help: "Full screen (⌃⌘F)") { NSApp.mainWindow?.toggleFullScreen(nil) }
-                BarButton(symbol: "xmark", label: "Stop", help: "Stop playing" + key(.startStop)) { Task { await p.stop() } }
             }
-            .padding(6)
-            .background(Color(hex: 0x0E0E10, opacity: 0.92), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(Theme.hairlineStrong))
-            .onHover { overBar = $0 }
+            BarButton(symbol: "xmark", label: "Stop", help: "Stop" + key(.startStop)) { Task { await p.stop() } }
         }
+        .padding(6)
+        .background(Color(hex: 0x0E0E10, opacity: 0.92), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(Theme.hairlineStrong))
+        .fixedSize()
     }
 
     private var split: some View { Rectangle().fill(Theme.hairlineStrong).frame(width: 1, height: 20).padding(.horizontal, 6) }
+}
+
+/// The little message over the picture ("Moment saved").
+struct PlayNotice: View {
+    let notice: PlayController.Notice
+    var body: some View {
+        Label(notice.text, systemImage: notice.symbol).font(Theme.font(13, .medium)).foregroundStyle(Theme.text).lineLimit(2)
+            .padding(.horizontal, 14).padding(.vertical, 8)
+            .background(Color.black.opacity(0.72), in: Capsule())
+            .overlay(Capsule().strokeBorder(Theme.hairlineStrong))
+            .id(notice.id)
+            .transition(.opacity.combined(with: .move(edge: .bottom)))
+            .allowsHitTesting(false)
+    }
+}
+
+/// Red and always in view while play is being recorded.
+struct RecordingChip: View {
+    let since: Date
+    var body: some View {
+        TimelineView(.periodic(from: since, by: 1)) { ctx in
+            HStack(spacing: 7) {
+                LiveDot(color: Theme.danger, size: 7)
+                Text("REC \(ctx.date.timeIntervalSince(since).durationText)").font(Theme.font(12, .bold)).monospacedDigit()
+            }
+            .foregroundStyle(Theme.dangerText)
+            .padding(.horizontal, 11).padding(.vertical, 6)
+            .background(Color.black.opacity(0.62), in: Capsule())
+            .overlay(Capsule().strokeBorder(Theme.danger.opacity(0.4)))
+        }
+        .transition(.opacity.combined(with: .scale(scale: 0.9)))
+        .allowsHitTesting(false)
+    }
+}
+
+/// What a world is doing while it opens.
+struct OpeningNote: View {
+    let name: String
+    let message: String
+    let cancel: () -> Void
+    var body: some View {
+        VStack(spacing: 14) {
+            ProgressView().controlSize(.small).tint(Theme.text)
+            Text(name).displayStyle(26).lineLimit(1)
+            Text(message.hasSuffix("…") ? message : message + "…").font(Theme.font(13)).foregroundStyle(Theme.text2)
+            Button("Cancel", action: cancel).buttonStyle(.atSmall).keyboardShortcut(.cancelAction).padding(.top, 6)
+        }
+        .padding(24)
+    }
 }
 
 private struct BarButton: View {

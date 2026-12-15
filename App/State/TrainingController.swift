@@ -78,7 +78,16 @@ final class TrainingController {
 
     var secondsLeft: Double? {
         guard isActive, phase != .paused, stage != .preparing, let p = live, !recentPace.isEmpty else { return nil }
-        return Double(max(0, p.totalSteps - p.step)) * recentPace.reduce(0, +) / Double(recentPace.count)
+        let now = recentPace.reduce(0, +) / Double(recentPace.count)
+        guard let w = worlds.entry(jobWorldID) else { return nil }
+        return Self.secondsLeft(p, now: now, w.definition, history: shownWorldID == jobWorldID ? history : nil)
+    }
+
+    /// Time left with each stage at its own pace: a long-play step takes about five times an ordinary one.
+    static func secondsLeft(_ p: WorldProgress, now: Double, _ d: WorldDefinition, history h: TrainingHistory?) -> Double? {
+        RunPlan(total: p.totalSteps - p.runStart, training: d.training).seconds(after: p.step - p.runStart, engine: d.engine) { s in
+            s == p.stage ? now : h?.secondsPerStep(in: s) ?? RunPlan.pace(s, d.engine, while: p.stage, at: now)
+        }
     }
 
     private func tick() {
@@ -225,6 +234,20 @@ final class TrainingController {
         return Double(h >> 11) / Double(1 << 53)
     }
 
+    /// What a run of this world would do now.
+    func plan(_ d: WorldDefinition) -> RunPlan {
+        RunPlan(steps: d.training.steps > 0 ? d.training.steps : WorldTraining.automaticSteps(seconds: data(for: d).seconds, clipSeconds: d.clipSeconds, engine: d.engine), training: d.training)
+    }
+
+    /// How long that takes, in words: "about 4 hours" (nil = not known yet for this kind of world).
+    func duration(_ d: WorldDefinition) -> String? {
+        // This world's own pace, if it was trained here before.
+        let known = shownWorldID == d.id ? history : nil
+        guard !data(for: d).train.isEmpty, let s = plan(d).seconds(engine: d.engine, pace: { known?.secondsPerStep(in: $0) }) else { return nil }
+        let measured = known?.secondsPerStep() != nil || SystemInfo.chipName.contains("M3 Max")
+        return s.aboutDuration + (measured ? "" : " on an M3 Max")
+    }
+
     /// Why this world can't start training now (nil = it can).
     func blocked(_ e: WorldEntry) -> String? {
         if isActive { return jobWorldID == e.id ? "This world is training." : "Another world is training. Stop it first." }
@@ -330,8 +353,9 @@ final class TrainingController {
         case .preparation(let p): preparation = p
         case .facts(let f): if let id = jobWorldID { worlds.update(id) { $0.facts = f } }
         case .progress(let p):
-            live = p
+            if live?.stage != p.stage { recentPace = [] }
             if p.secondsPerStep.isFinite, p.secondsPerStep > 0 { recentPace.append(p.secondsPerStep); if recentPace.count > 20 { recentPace.removeFirst() } }
+            live = p
             if shown { history.add(p) }
         case .validation(let v): if shown { history.add(v) }
         case .checkpoint: worlds.refresh()
@@ -347,7 +371,7 @@ final class TrainingController {
         jobWorldID = e.id; phase = p; stage = s; preparation = prep; logs = l; message = ""
         Task {
             try? await Task.sleep(for: .milliseconds(500))
-            live = history.last; recentPace = history.secondsPerStep.map { [$0] } ?? []
+            live = history.last; recentPace = history.secondsPerStep(in: history.lastStage).map { [$0] } ?? []
         }
     }
 }

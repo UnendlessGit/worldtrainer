@@ -2,24 +2,31 @@ import Charts
 import SwiftUI
 import WTCore
 
-/// Training › the chart card: loss, held-out, long play and controls over the steps.
+/// Training › the chart card: loss, held-out, long play and controls over the steps. Each stage
+/// measures something else, so only one stage is drawn at a time.
 struct ChartCard: View {
     let history: TrainingHistory
-    /// Step of the best checkpoint (nil = the best check so far).
-    var bestStep: Int?
+    /// The stage the world is in, shown until another one is picked.
+    var stage: TrainingPhase
     @State private var mode = ChartCard.first
+    @State private var picked: TrainingPhase?
     /// The chart shown first (snapshots choose it).
     static var first = Mode.loss
     enum Mode: Hashable { case loss, heldOut, longPlay, controls }
 
     var body: some View {
-        let s = series
+        let stages = stages, shown = picked.flatMap { stages.contains($0) ? $0 : nil } ?? (stages.contains(stage) ? stage : stages.last ?? .training)
+        let s = series(shown)
         Panel(padding: 20) {
             VStack(alignment: .leading, spacing: 16) {
                 HStack {
-                    Segmented(options: [(.loss, "Loss"), (.heldOut, "Held-out"), (.longPlay, "Long play"), (.controls, "Controls")], selection: $mode, compact: true)
-                    Spacer()
-                    if s.count > 1 { ForEach(s) { legend($0.color, $0.name) } }
+                    Segmented(options: [(.loss, "Loss"), (.heldOut, "Held-out"), (.longPlay, "Long play"), (.controls, "Controls")], selection: $mode, compact: true).fixedSize()
+                    Spacer(minLength: 8)
+                    if s.filter({ $0.named }).count > 1 { ForEach(s.filter(\.named)) { legend($0.color, $0.name) } }
+                    else if stages.count > 1 {
+                        Picker("", selection: Binding(get: { shown }, set: { picked = $0 })) { ForEach(stages, id: \.self) { Text($0.title).tag($0) } }
+                            .labelsHidden().fixedSize().help("Every stage measures something else, so each has its own chart").accessibilityLabel("Stage")
+                    }
                 }
                 Group {
                     if s.allSatisfy({ $0.points.isEmpty }) {
@@ -29,46 +36,69 @@ struct ChartCard: View {
                         }
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                     } else {
-                        RunChart(series: s, best: mode == .heldOut || mode == .loss ? bestStep ?? history.best?.step : nil, log: mode == .loss, baseline: mode == .controls ? (1, "ignores your keys") : nil, decimals: mode == .controls ? 2 : 4)
+                        RunChart(series: s, best: mode == .heldOut ? history.best(in: shown)?.step : nil, log: mode == .loss && shown == .training, baseline: mode == .controls ? (1, "ignores your keys") : nil, decimals: mode == .controls ? 2 : 4)
                     }
                 }
                 .frame(height: 280)
-                .id(mode)
+                .id(AnyHashable([AnyHashable(mode), AnyHashable(shown)]))
                 .transition(.opacity)
-                Text(caption).font(Theme.font(12)).foregroundStyle(Theme.faint).fixedSize(horizontal: false, vertical: true)
+                Text(caption(shown)).font(Theme.font(12)).foregroundStyle(Theme.faint).fixedSize(horizontal: false, vertical: true)
             }
         }
         .animation(Theme.spring, value: mode)
+        .animation(Theme.spring, value: shown)
     }
 
-    private var series: [RunSeries] {
-        let m = history.metrics
+    /// The stages that have something to show in this chart.
+    private var stages: [TrainingPhase] {
+        TrainingHistory.stages.filter { s in
+            switch mode {
+            case .loss: history.loss.contains { $0.stage == s && !$0.points.isEmpty }
+            case .longPlay: s == .selfPlay && !history.metrics(in: s).isEmpty
+            case .heldOut, .controls: !history.metrics(in: s).isEmpty
+            }
+        }
+    }
+
+    private func series(_ stage: TrainingPhase) -> [RunSeries] {
+        let m = history.metrics(in: stage)
         switch mode {
-        case .loss: return [RunSeries(name: "Training", color: Theme.text, points: history.loss, dots: false)]
+        case .loss:
+            // Several runs of the same stage: one line each, with a gap where another stage was.
+            return history.loss.filter { $0.stage == stage }.map { RunSeries(name: "Training \($0.id)", color: Theme.text, points: $0.points, dots: false, named: false) }
         case .heldOut: return [RunSeries(name: "Held-out", color: Theme.accentLine, points: m.map { .init(step: $0.step, value: $0.heldOut) })]
         case .controls: return [RunSeries(name: "Listens to keys", color: Theme.live, points: m.map { .init(step: $0.step, value: $0.controlUse) })]
         case .longPlay:
             let colors = [Theme.text, Theme.accentLine, Theme.live, Theme.warning, Theme.ai, Theme.correction]
             let horizons = Array(Set(m.flatMap { $0.longPlay.map(\.seconds) })).sorted().prefix(colors.count)
             return horizons.enumerated().map { i, h in
-                RunSeries(name: "After \(LastCheckCard.seconds(h))", color: colors[i], points: m.compactMap { x in x.longPlay.first { $0.seconds == h }.map { .init(step: x.step, value: $0.error) } })
+                RunSeries(name: LastCheckCard.seconds(h), color: colors[i], points: m.compactMap { x in x.longPlay.first { $0.seconds == h }.map { .init(step: x.step, value: $0.error) } })
             }
         }
     }
 
-    private var empty: String { mode == .loss ? "The chart appears once training starts." : "Results appear after the first check on held-out recordings." }
-
-    private var caption: String {
+    private var empty: String {
         switch mode {
-        case .loss: "How wrong the world is on the clips it learns from. It falls quickly at first, then slowly."
-        case .heldOut: "The same on recordings it never learned from. When this stops falling, more training won't help; more footage will."
-        case .longPlay: "How far its picture drifts from the real recording when it plays by itself with the same keys. Lower is better."
-        case .controls: "How much worse it gets with the wrong keys. At 1.0 it ignores them; the higher, the better it listens."
+        case .loss: "The chart appears once training starts."
+        case .longPlay: "Results appear once it practises long play."
+        default: "Results appear after the first check on held-out recordings."
+        }
+    }
+
+    private func caption(_ stage: TrainingPhase) -> String {
+        switch (mode, stage) {
+        case (.loss, .selfPlay): "How far its own play still is from what it learned. This one jumps around; the held-out chart says more."
+        case (.loss, .picture): "How much its final pictures differ from the real ones."
+        case (.loss, _): "How wrong the world is on the clips it learns from. It falls quickly at first, then slowly."
+        case (.heldOut, .selfPlay): "Long-play score: ten seconds of play on its own, on recordings it never learned from. 0 is identical to what really happened, 1 is as different as two random moments."
+        case (.heldOut, _): "Error of the very next pictures, on recordings it never learned from. When it stops falling, more footage helps more than more training."
+        case (.longPlay, _): "How far its picture is from the real one after so many seconds on its own. 0 is identical, 1 is as different as two random moments. It always grows with time; lower lines are better."
+        case (.controls, _): "How much worse it gets with the wrong keys. At 1.0 it ignores them; the higher, the better it listens."
         }
     }
 
     private func legend(_ c: Color, _ s: String) -> some View {
-        HStack(spacing: 7) { Capsule().fill(c).frame(width: 14, height: 2); Text(s).font(Theme.font(12)).foregroundStyle(Theme.text2).lineLimit(1).fixedSize() }.padding(.leading, 10)
+        HStack(spacing: 6) { Capsule().fill(c).frame(width: 12, height: 2); Text(s).font(Theme.font(12)).foregroundStyle(Theme.text2).lineLimit(1).fixedSize() }.padding(.leading, 6)
     }
 }
 
@@ -77,6 +107,8 @@ struct RunSeries: Identifiable {
     let color: Color
     let points: [TrainingHistory.Point]
     var dots = true
+    /// Shown in the legend.
+    var named = true
     var id: String { name }
 }
 

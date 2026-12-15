@@ -202,7 +202,7 @@ extension WaypointTrainer {
                 if timed > 0 { secondsPerStep = Date().timeIntervalSince(clock) / Double(timed) }
                 if timed >= 50 { clock = Date(); timed = 0 }
                 losses = Array(gaps.suffix(50))
-                progress(rate: 3e-5 * d0Rate)
+                progress(rate: 3e-5 * d0Rate, phase: .selfPlay)
             }
             if k % max(25, self.d.training.validateEvery * 2 / 5) == 0 || k == steps {
                 job.emit(.phase(.validating, ""))
@@ -235,7 +235,7 @@ extension WaypointTrainer {
     /// Plays held-out recordings' controls for ten seconds from a real start and compares with what really happened.
     func longCheck(_ weights: Parameters) -> WorldMetrics {
         let s = held ?? data!, gen = min(Int(10 / span), s.longest - T)
-        guard gen >= 8 else { return WorldMetrics(step: step, heldOut: 1, controlUse: 1, longPlay: [], liveliness: nil) }
+        guard gen >= 8 else { return WorldMetrics(step: step, heldOut: 1, controlUse: 1, longPlay: [], liveliness: nil, phase: .selfPlay) }
         var errors = [Double](repeating: 0, count: gen), n = 0.0, lively = 0.0, different = 0.0, spread = 0.0
         for c in longClips(s, T + gen) {
             let z = c.z, r = rows(c.controls)
@@ -261,7 +261,7 @@ extension WaypointTrainer {
         let scale = 1 / max(1e-6, 2 * spread), curve = errors.map { $0 * scale }
         let points = [0.25, 1, 3, 6, 10].map { max(1, Int(($0 / span).rounded())) }.filter { $0 <= gen }.map { HorizonError(seconds: Double($0) * span, error: curve[$0 - 1]) }
         let l = lively / n, score = curve.reduce(0, +) / Double(gen) * (1 + abs(log(max(l, 0.05))))
-        return WorldMetrics(step: step, heldOut: score, controlUse: different / n, longPlay: points, liveliness: l)
+        return WorldMetrics(step: step, heldOut: score, controlUse: different / n, longPlay: points, liveliness: l, phase: .selfPlay)
     }
 
     private func longClips(_ s: ClipSampler, _ want: Int) -> [(z: MLXArray, controls: [[Float]])] {

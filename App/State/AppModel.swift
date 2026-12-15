@@ -19,7 +19,8 @@ final class AppModel {
     let downloads: DownloadCenter
     let training: TrainingController
     let player: PlayController
-    var tab: AppTab = .library { didSet { if oldValue == .play, tab != .play { player.pause() } } }
+    /// Leaving Play pauses the world, unless it has a window of its own.
+    var tab: AppTab = .library { didSet { if oldValue == .play, tab != .play, !player.inWindow { player.pause() } } }
     /// The world shown in Worlds and Training.
     var selectedWorldID: UUID?
     /// The section open in Worlds (kept when switching worlds, set by links from other tabs).
@@ -148,7 +149,7 @@ final class ShortcutMonitor {
     func start(_ app: AppModel) {
         guard monitor == nil, !LaunchMode.isHeadless else { return }
         monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .otherMouseDown]) { [weak self, weak app] e in
-            guard let self, let app, !self.paused, app.tab == .play, e.window?.attachedSheet == nil, e.window?.sheetParent == nil else { return e }
+            guard let self, let app, !self.paused, app.tab == .play || app.player.inWindow, e.window?.attachedSheet == nil, e.window?.sheetParent == nil else { return e }
             let h = Hotkey(e)
             let st = app.settings.stored
             guard let c = PlayCommand.allCases.first(where: { st[keyPath: $0.path] == h }) else { return e }

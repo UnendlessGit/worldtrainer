@@ -10,7 +10,7 @@ import WTRuntime
 /// `--library-root`, `--worlds-root`, `--select-world <name>`, `--world-section <name>`,
 /// `--settings-section <name>`, `--select-recording <path>`, `--select-folder <key>`,
 /// `--library-search <text>`, `--window-size 1100x720`, `--training-phase <phase>`,
-/// `--playing playing|paused|loading|recording`, `--new-world`, `--snapshot-wait <seconds>`.
+/// `--playing playing|paused|loading|recording|comparing|compared|window`, `--new-world`, `--snapshot-wait <seconds>`.
 enum UISnapshotter {
     @MainActor static func runIfRequested(app: AppModel) async {
         guard let path = LaunchMode.value("--ui-snapshot") else { return }
@@ -61,6 +61,20 @@ enum UISnapshotter {
             if let r = app.library.recordings(for: w.definition).first { img = await StartPictures.image(recording: r.url, seconds: r.meta.duration / 2, maxWidth: 1024) }
             app.player.previewForSnapshot(w, phase: s == "paused" ? .paused : s == "loading" ? .loading("Loading the world") : .playing, image: img, recording: s == "recording", held: [87, 68, 1])
             if s == "recording" { app.player.say("Moment saved", "bookmark.fill") }
+            if s.hasPrefix("compar") {
+                var c = PlaySession.Comparison()
+                for i in 0 ..< (s == "compared" ? 92 : 38) {
+                    let t = Double(i + 1) / 4
+                    c.seconds.append(t); c.match.append(min(1, max(0.04, 0.97 / (1 + exp((t - 5.2) * 0.9)) + 0.06 * sin(t * 3))))
+                }
+                c.trueSeconds = 4.8; c.held = [87, 65]; c.ended = s == "compared"
+                app.player.previewForSnapshot(comparing: c, real: img, trained: LaunchMode.value("--trained") != nil)
+            }
+            if s == "window" {
+                let g = app.player.previewWindowForSnapshot(w)
+                try? await Task.sleep(for: .seconds(wait))
+                if let g { save(root(g), dir, "playing-window-own"); print("window \(g.frame.size)") }
+            }
             try? await Task.sleep(for: .seconds(wait))
             save(root(window), dir, "playing-\(s)")
             return finish(window, frame)

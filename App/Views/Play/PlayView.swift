@@ -8,7 +8,9 @@ struct PlayView: View {
 
     var body: some View {
         Group {
-            if p.isActive { PlayingView(app: app).transition(.opacity) } else { setup }
+            if p.isActive, p.comparing { ComparingView(app: app).transition(.opacity) }
+            else if p.isActive, !p.inWindow { PlayingView(app: app).transition(.opacity) }
+            else { setup }
         }
         .onAppear { p.settle() }
         .onChange(of: app.library.loaded) { _, _ in p.settle() }
@@ -25,7 +27,7 @@ struct PlayView: View {
                 hero.riseIn()
                 if let e = p.errorMessage { InlineError(message: e) }
                 TrainingNote(app: app)
-                if let w = p.world, w.playCheckpoint?.stillLearning == true {
+                if !p.isActive, let w = p.world, w.stillLearning(w.playCheckpoint) {
                     HStack(spacing: 14) {
                         Image(systemName: "graduationcap").font(.system(size: 14)).foregroundStyle(Theme.warning)
                         VStack(alignment: .leading, spacing: 2) {
@@ -45,8 +47,11 @@ struct PlayView: View {
                     // Both columns scroll on their own if there is more than fits.
                     ScrollView {
                         VStack(alignment: .leading, spacing: 20) {
-                            RecordPlayCard(app: app)
-                            StartGrid(app: app)
+                            if p.isActive { WindowPanel(app: app) } else {
+                                RecordPlayCard(app: app)
+                                CompareCard(app: app)
+                                StartGrid(app: app)
+                            }
                         }
                         .padding(.bottom, 32)
                     }
@@ -68,11 +73,11 @@ struct PlayView: View {
     // MARK: Hero
 
     private var hero: some View {
-        let w = p.world
+        let w = p.isActive ? p.playing : p.world, opening = if case .loading = p.phase { true } else { false }
         return HStack(spacing: 26) {
-            GoButton(running: false, starting: false) { p.toggle() }
-                .disabled(p.blocked != nil)
-                .help(p.blocked ?? "Start playing (\(app.settings.stored.startStopHotkey.display))")
+            GoButton(running: p.isActive && !opening, starting: opening) { p.toggle() }
+                .disabled(!p.isActive && p.blocked != nil)
+                .help(p.isActive ? "Stop (\(app.settings.stored.startStopHotkey.display))" : p.blocked ?? "Start playing (\(app.settings.stored.startStopHotkey.display))")
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 12) {
                     NameMenu(name: w?.name ?? "Choose a world", size: 34) {
@@ -80,9 +85,11 @@ struct PlayView: View {
                             Button(e.isTrained ? e.name : "\(e.name) (not trained)") { p.selectedWorldID = e.id }.disabled(!e.isTrained)
                         }
                     }
-                    if let c = w?.playCheckpoint { Pill(text: c.label, color: c.stillLearning ? Theme.warning : c.isBest ? Theme.live : Theme.text2).fixedSize() }
+                    .allowsHitTesting(!p.isActive)
+                    if let w, let c = w.playCheckpoint { Pill(text: c.label, color: w.stillLearning(c) ? Theme.warning : c.isBest ? Theme.live : Theme.text2).fixedSize() }
                 }
                 HStack(spacing: 10) {
+                    if p.isActive { LiveDot(color: p.isPlaying ? Theme.live : Theme.warning) }
                     Text(status).font(Theme.font(13)).foregroundStyle(Theme.muted).lineLimit(1)
                     if let w, !w.isTrained { Button("Train it") { app.selectedWorldID = w.id; app.tab = .training }.buttonStyle(.atSmall) }
                 }
@@ -103,10 +110,17 @@ struct PlayView: View {
         }
         .padding(.horizontal, 26).padding(.vertical, 22)
         .background(Theme.surface, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(Theme.hairline))
+        .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(p.isActive ? Theme.live.opacity(0.35) : Theme.hairline))
+        .animation(Theme.spring, value: p.phase)
     }
 
     private var status: String {
+        switch p.phase {
+        case .loading(let m): return m + "…"
+        case .playing: return "Playing in its own window"
+        case .paused: return "Paused"
+        default: break
+        }
         if let b = p.blocked { return b }
         switch p.start {
         case .recording(let u, let t): return "Ready · starts at \(t.durationText) of \(app.library.byURL[u]?.meta.name ?? u.deletingPathExtension().lastPathComponent)"
@@ -135,6 +149,11 @@ struct PlayView: View {
             .toggleStyle(.oled)
             Rows(title: "Mouse", footer: facts?.usesMouse == false ? "The recordings of this world hardly use the mouse, so it won't react to it." : "Click the picture to play with the mouse. Esc lets it go, Esc again pauses.") {
                 LabeledSlider(title: "Sensitivity", value: $p.options.mouseSensitivity, range: 0.25 ... 3, step: 0.05, format: { String(format: "%.2f×", $0) })
+            }
+            Rows(title: "Window", footer: settings.stored.playsInWindow
+                 ? "AgentTrainer can play here: choose this window in its Run tab. It looks like a game's window: the picture, a title bar and nothing else."
+                 : "The world fills this window, with its controls on top.") {
+                Toggle("Play in its own window", isOn: $settings.stored.playsInWindow).toggleStyle(.oled).disabled(p.isActive)
             }
             keys(facts)
         }
@@ -314,13 +333,19 @@ struct StartGrid: View {
                         ForEach(p.suggestions, id: \.self) { s in
                             if case .recording(let u, let t) = s {
                                 tile(on: p.start == s, title: app.library.byURL[u].map { app.library.relativeName($0.folder) } ?? "Recording", detail: "\(t.durationText) of \(app.library.byURL[u]?.meta.name ?? u.deletingPathExtension().lastPathComponent)") {
-                                    MomentThumb(recording: u, seconds: t)
+                                    MomentThumb(recording: u, seconds: t).overlay(alignment: .topLeading) {
+                                        if p.heldOut.contains(u) {
+                                            Text("Held out").font(Theme.font(10.5, .semibold)).foregroundStyle(Theme.live)
+                                                .padding(.horizontal, 7).padding(.vertical, 3).background(Color.black.opacity(0.7), in: Capsule()).padding(6)
+                                                .help("The world never learned from this recording, so it is the fair test for Compare.")
+                                        }
+                                    }
                                 } action: { p.start = s }
                                 .contextMenu { Button("Show in Library") { app.show(recording: u) } }
                             }
                         }
                     }
-                    Text("Real moments from this world's recordings. The world takes over from the picture you choose.").font(Theme.font(12)).foregroundStyle(Theme.faint)
+                    Text("Real moments from this world's recordings. The world takes over from the picture you choose. It never learned from the ones marked “Held out”.").font(Theme.font(12)).foregroundStyle(Theme.faint)
                 }
             }
         }

@@ -124,7 +124,7 @@ final class WaypointTrainer {
         try MLX.save(arrays: t, url: tmp.appendingPathComponent("trainer.safetensors"))
         try? fm.removeItem(at: dir)
         try fm.moveItem(at: tmp, to: dir)
-        let info = CheckpointInfo(name: name, step: step, heldOut: score, playable: !player.isEmpty)
+        let info = CheckpointInfo(name: name, step: step, heldOut: score, playable: tunes ? !player.isEmpty : nil)
         try job.package.writeInfo(info)
         job.emit(.checkpoint(info))
         // Keep the newest few, and always the best one and the one the user picked for Play.
@@ -229,12 +229,12 @@ final class WaypointTrainer {
         if job.control.isStopped, step > first { try save("step-\(step)", score: nil) }
     }
 
-    func progress(rate: Double) {
+    func progress(rate: Double, phase: TrainingPhase = .training) {
         let recent = losses.suffix(50)
         let perStep = Double(T) * span
         job.emit(.progress(WorldProgress(step: step, totalSteps: max(total, step), runStart: runStart, loss: Double(recent.reduce(0, +)) / Double(max(1, recent.count)), learningRate: rate,
                                          secondsPerStep: secondsPerStep, gameSecondsPerSecond: secondsPerStep > 0 ? perStep / secondsPerStep : 0,
-                                         passes: chunksSeen / Double(max(1, data.totalChunks)), peakMemoryGB: Double(Memory.peakMemory) / 1e9)))
+                                         passes: chunksSeen / Double(max(1, data.totalChunks)), peakMemoryGB: Double(Memory.peakMemory) / 1e9, phase: phase)))
         if losses.count > 400 { losses.removeFirst(200) }
     }
 
@@ -282,7 +282,7 @@ final class WaypointTrainer {
             for j in T - 16 / shape.framesPerChunk ..< T { w[j].swapAt(65, 68); w[j].swapAt(37, 39); w[j][256] = -w[j][256] }
             right += error(c.z, c.c, 1, i); wrong += error(c.z, w, 1, i)
         }
-        return WorldMetrics(step: step, heldOut: all / max(1, n), controlUse: right > 0 ? wrong / right : 1, longPlay: [], liveliness: nil)
+        return WorldMetrics(step: step, heldOut: all / max(1, n), controlUse: right > 0 ? wrong / right : 1, longPlay: [], liveliness: nil, phase: .training)
     }
 
     /// A side-by-side clip on held-out footage: the world starts from real pictures, then plays on its own with the recorded keys.

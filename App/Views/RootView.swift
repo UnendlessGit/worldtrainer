@@ -5,7 +5,7 @@ struct RootView: View {
     @Bindable var app: AppModel
 
     /// The world fills the whole window while it is being played.
-    private var immersed: Bool { app.tab == .play && app.player.isActive }
+    private var immersed: Bool { app.tab == .play && app.player.isActive && !app.player.inWindow }
     /// The tabs come back while play is paused, so you can look at something else and return.
     private var hidesBar: Bool { immersed && !app.player.isPaused }
 

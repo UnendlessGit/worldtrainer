@@ -9,14 +9,63 @@ struct GameView: NSViewRepresentable {
     /// The pointer moved (to show the overlay).
     let onMove: () -> Void
 
-    func makeNSView(context: Context) -> GameNSView { GameNSView(player: player) }
+    func makeNSView(context: Context) -> GameNSView { GameNSView(player: player, place: .app) }
     func updateNSView(_ v: GameNSView, context: Context) { v.aspect = aspect; v.onMove = onMove }
     static func dismantleNSView(_ v: GameNSView, coordinator: ()) { v.detach() }
 }
 
+/// Pictures only, for the real footage while comparing.
+struct PictureView: NSViewRepresentable {
+    let frames: FrameSink
+    let aspect: Double
+
+    final class Screen: NSView {
+        let picture = PictureLayer()
+        var aspect = 1.6 { didSet { if aspect != oldValue { needsLayout = true } } }
+        override init(frame: NSRect) { super.init(frame: frame); wantsLayer = true; layer?.addSublayer(picture) }
+        required init?(coder: NSCoder) { fatalError() }
+        override func layout() { super.layout(); picture.fit(in: bounds, aspect: aspect) }
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    }
+
+    func makeNSView(context: Context) -> Screen { let s = Screen(); frames.attach(s.picture); return s }
+    func updateNSView(_ v: Screen, context: Context) { v.aspect = aspect }
+}
+
+/// The layer the world's pictures go into, with every implicit animation off.
+final class PictureLayer: CALayer {
+    override init() {
+        super.init()
+        contentsGravity = .resize
+        magnificationFilter = .linear
+        minificationFilter = .linear
+        isOpaque = true
+        backgroundColor = .black
+        actions = ["contents": NSNull(), "bounds": NSNull(), "position": NSNull(), "frame": NSNull()]
+    }
+    override init(layer: Any) { super.init(layer: layer) }
+    required init?(coder: NSCoder) { fatalError() }
+
+    /// As large as the shape allows. A pixel of rounding isn't worth a black line.
+    func fit(in b: CGRect, aspect: Double) {
+        guard b.width > 0, b.height > 0, aspect > 0 else { return }
+        var s = CGSize(width: b.width, height: b.width / aspect)
+        if s.height > b.height { s = CGSize(width: b.height * aspect, height: b.height) }
+        if b.width - s.width < 3, b.height - s.height < 3 { s = b.size }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        frame = CGRect(x: (b.width - s.width) / 2, y: (b.height - s.height) / 2, width: s.width, height: s.height).integral
+        CATransaction.commit()
+    }
+}
+
 final class GameNSView: NSView {
+    /// Inside the app's window, with the overlay around it, or in a window of its own, where other
+    /// apps may send the keys and the mouse.
+    enum Place { case app, window }
+    private let place: Place
     private let player: PlayController
-    private let picture = CALayer()
+    private let picture = PictureLayer()
     private var observers: [NSObjectProtocol] = []
     private var monitor: Any?
     /// Keys and buttons sent down and not yet up, so a release always matches a press.
@@ -24,17 +73,12 @@ final class GameNSView: NSView {
     var onMove: () -> Void = {}
     var aspect = 1.6 { didSet { if aspect != oldValue { needsLayout = true } } }
 
-    init(player: PlayController) {
+    init(player: PlayController, place: Place) {
         self.player = player
+        self.place = place
         super.init(frame: .zero)
         wantsLayer = true
         layer?.backgroundColor = .black
-        picture.contentsGravity = .resize
-        picture.magnificationFilter = .linear
-        picture.minificationFilter = .linear
-        picture.isOpaque = true
-        picture.backgroundColor = .black
-        picture.actions = ["contents": NSNull(), "bounds": NSNull(), "position": NSNull(), "frame": NSNull()]
         layer?.addSublayer(picture)
         player.frames.attach(picture)
     }
@@ -47,15 +91,7 @@ final class GameNSView: NSView {
 
     override func layout() {
         super.layout()
-        // The whole view, or as much of it as the picture's shape allows.
-        let b = bounds
-        guard b.width > 0, b.height > 0, aspect > 0 else { return }
-        var s = CGSize(width: b.width, height: b.width / aspect)
-        if s.height > b.height { s = CGSize(width: b.height * aspect, height: b.height) }
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        picture.frame = CGRect(x: (b.width - s.width) / 2, y: (b.height - s.height) / 2, width: s.width, height: s.height).integral
-        CATransaction.commit()
+        picture.fit(in: bounds, aspect: aspect)
     }
 
     override func viewDidMoveToWindow() {
@@ -63,18 +99,20 @@ final class GameNSView: NSView {
         observers.forEach(NotificationCenter.default.removeObserver); observers = []
         guard let w = window else { return }
         w.makeFirstResponder(self)
+        w.acceptsMouseMovedEvents = true
         // Losing focus lets go of everything: no key may stay held in the world.
         for n in [NSWindow.didResignKeyNotification, NSApplication.didResignActiveNotification] {
             observers.append(NotificationCenter.default.addObserver(forName: n, object: n == NSWindow.didResignKeyNotification ? w : nil, queue: nil) { [weak self] _ in
                 MainActor.assumeIsolated { self?.letGo() }
             })
         }
-        // A world nobody can see waits.
-        for n in [NSWindow.willCloseNotification, NSWindow.didMiniaturizeNotification] {
+        // A world nobody can see waits. (Its own window stops it when closed, and keeps going behind
+        // others, because something else may be playing.)
+        if place == .app { for n in [NSWindow.willCloseNotification, NSWindow.didMiniaturizeNotification] {
             observers.append(NotificationCenter.default.addObserver(forName: n, object: w, queue: nil) { [weak self] _ in
                 MainActor.assumeIsolated { self?.player.pause() }
             })
-        }
+        } }
         // Movement and releases are followed for the whole app: with the pointer held still, events
         // can belong to whatever lies under it.
         if monitor == nil {
@@ -92,6 +130,19 @@ final class GameNSView: NSView {
 
     private func letGo() { down = []; buttonsDown = []; player.letGo() }
 
+    /// Sent by another app (an agent playing here) instead of coming from the keyboard or mouse.
+    private static func isPosted(_ e: NSEvent) -> Bool {
+        guard let c = e.cgEvent else { return false }
+        return c.getIntegerValueField(.eventSourceUnixProcessID) != 0 || c.getIntegerValueField(.eventSourceUserData) != 0
+    }
+
+    /// In its own window the mouse counts as soon as it is over the picture, held or not.
+    private func pointsHere(_ e: NSEvent) -> Bool {
+        guard place == .window, let w = window, w.isKeyWindow, e.window === w || e.window == nil else { return false }
+        let p = e.window == nil ? w.convertPoint(fromScreen: e.locationInWindow) : e.locationInWindow
+        return bounds.contains(convert(p, from: nil))
+    }
+
     private var live: Bool { player.isPlaying }
     private var captured: Bool { MouseCapture.shared.isOn }
 
@@ -102,7 +153,8 @@ final class GameNSView: NSView {
                 if live { player.session?.input.moveMouse(dx: e.deltaX, dy: e.deltaY) }
                 return nil
             }
-            if e.window === window { onMove() }
+            if pointsHere(e) { if live { player.session?.input.moveMouse(dx: e.deltaX, dy: e.deltaY) } }
+            else if e.window === window { onMove() }
             return e
         case .leftMouseUp, .rightMouseUp, .otherMouseUp:
             guard buttonsDown.remove(e.buttonNumber) != nil else { return e }
@@ -119,11 +171,12 @@ final class GameNSView: NSView {
     // MARK: Keys
 
     override func keyDown(with e: NSEvent) {
-        if e.keyCode == 0x35 { if !e.isARepeat { player.escape() }; return }
+        // Esc belongs to you: it frees the mouse and pauses. One sent by an agent is a key like any other.
+        if e.keyCode == 0x35, !(place == .window && Self.isPosted(e)) { if !e.isARepeat { player.escape() }; return }
         // ⌘ combinations are for the app and macOS, never for the world.
         guard !e.modifierFlags.contains(.command) else { return super.keyDown(with: e) }
         guard live else {
-            if e.keyCode == 0x31, player.isPaused, !e.isARepeat { player.resume() }
+            if e.keyCode == 0x31, player.isPaused, !e.isARepeat, !(place == .window && Self.isPosted(e)) { player.resume() }
             return
         }
         guard !e.isARepeat else { return }
@@ -153,9 +206,14 @@ final class GameNSView: NSView {
 
     private func press(_ e: NSEvent) {
         window?.makeFirstResponder(self)
-        if player.isPaused { player.resume(); if player.usesMouse { player.capture(centre: centre) }; return }
-        guard live else { return }
-        if !captured, player.usesMouse {
+        let posted = place == .window && Self.isPosted(e)
+        if player.isPaused, !posted { player.resume(); if player.usesMouse { player.capture(centre: centre) }; return }
+        guard live, !player.comparing else { return }
+        if place == .window {
+            // Here every click counts. Yours also takes the mouse, so you can turn without running out
+            // of screen; an agent's doesn't, or it would take the pointer away from you.
+            if !captured, player.usesMouse, !posted { player.capture(centre: centre) }
+        } else if !captured, player.usesMouse {
             // The click that takes the mouse isn't a click in the game.
             player.capture(centre: centre)
             return
@@ -169,7 +227,7 @@ final class GameNSView: NSView {
     override func otherMouseDown(with e: NSEvent) { press(e) }
 
     override func scrollWheel(with e: NSEvent) {
-        guard live, captured || !player.usesMouse else { return }
+        guard live, captured || !player.usesMouse || pointsHere(e) else { return }
         // The same unit AgentTrainer records: lines, up positive.
         let lines = e.cgEvent?.getDoubleValueField(.scrollWheelEventFixedPtDeltaAxis1) ?? Double(e.deltaY)
         if lines != 0 { player.session?.input.scroll(lines: lines) }

@@ -52,7 +52,10 @@ public struct WorldProgress: Codable, Hashable, Sendable {
     /// Passes over the recordings so far in this run.
     public var passes: Double
     public var peakMemoryGB: Double
-    public init(step: Int, totalSteps: Int, runStart: Int, loss: Double, learningRate: Double, secondsPerStep: Double, gameSecondsPerSecond: Double, passes: Double, peakMemoryGB: Double) {
+    /// The stage this step belongs to. `loss` measures something else in each, so never mix them.
+    public var phase: TrainingPhase?
+    public init(step: Int, totalSteps: Int, runStart: Int, loss: Double, learningRate: Double, secondsPerStep: Double, gameSecondsPerSecond: Double, passes: Double, peakMemoryGB: Double, phase: TrainingPhase? = nil) {
+        self.phase = phase
         self.step = step; self.totalSteps = totalSteps; self.runStart = runStart; self.loss = loss; self.learningRate = learningRate
         self.secondsPerStep = secondsPerStep; self.gameSecondsPerSecond = gameSecondsPerSecond; self.passes = passes; self.peakMemoryGB = peakMemoryGB
     }
@@ -71,7 +74,11 @@ public struct WorldMetrics: Codable, Hashable, Sendable {
     public var longPlay: [HorizonError]
     /// How alive the picture still is at the end of long play: 1 = like the real game, below = washed out.
     public var liveliness: Double?
-    public init(step: Int, heldOut: Double, controlUse: Double, longPlay: [HorizonError], liveliness: Double?) {
+    /// The stage it was measured in. `heldOut` is a next-picture error while learning the game, and
+    /// a long-play score while practising.
+    public var phase: TrainingPhase?
+    public init(step: Int, heldOut: Double, controlUse: Double, longPlay: [HorizonError], liveliness: Double?, phase: TrainingPhase? = nil) {
+        self.phase = phase
         self.step = step; self.heldOut = heldOut; self.controlUse = controlUse; self.longPlay = longPlay; self.liveliness = liveliness
     }
 }

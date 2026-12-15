@@ -30,6 +30,8 @@ let package = Package(
         .executableTarget(name: "wtctl", dependencies: ["WTCore", "WTMedia", "WTModel", "WTTraining", "WTRuntime"]),
         // No MLX: builds with plain `swift build`, streams prepared frames to the research scripts.
         .executableTarget(name: "wtprep", dependencies: ["WTCore", "WTMedia"]),
+        .testTarget(name: "WTCoreTests", dependencies: ["WTCore", "WTMedia"]),
+        .testTarget(name: "WTEngineTests", dependencies: ["WTCore", "WTMedia", "WTModel", "WTTraining", "WTRuntime"] + mlx),
     ],
     swiftLanguageModes: [.v5]
 )

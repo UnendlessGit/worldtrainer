@@ -14,13 +14,14 @@ struct WorldEntry: Identifiable, Hashable {
     var isTrained: Bool { !checkpoints.isEmpty }
     var trainedSteps: Int { checkpoints.map(\.step).max() ?? 0 }
     var best: CheckpointInfo? { checkpoints.first(where: \.isBest) }
+    /// A pretrained world that is still in "Learning the game": what it learned can't be played yet.
+    /// (One from scratch plays what it learned from its first checkpoint on.)
+    func stillLearning(_ c: CheckpointInfo?) -> Bool { definition.engine == .waypoint && c?.playable == false }
     /// The checkpoint Play uses: the chosen one, else the best, else the newest.
     var playCheckpoint: CheckpointInfo? { checkpoints.first { $0.name == definition.playsCheckpoint } ?? checkpoints.first }
 }
 
 extension CheckpointInfo {
-    /// A pretrained world that is still in "Learning the game": what it learned can't be played yet.
-    var stillLearning: Bool { playable == false }
     static let stillLearningNote = "Still learning. Until it has practised long play, this world plays like the untrained model and doesn't know your game yet."
     var label: String { isBest ? "Best · step \(step.formatted())" : "Step \(step.formatted())" }
 }

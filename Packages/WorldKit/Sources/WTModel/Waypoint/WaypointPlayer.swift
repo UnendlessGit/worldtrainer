@@ -29,6 +29,7 @@ public final class WaypointPlayer {
     }
     public private(set) var memory = Memory()
 
+    /// `schedule`: the noise levels `next` will be asked to draw through, besides Play's own.
     /// `weights`: base weights with the fine-tune already merged (``Waypoint/merge(_:tuned:dtype:)``).
     public init(weights: [String: MLXArray], shape: WorldShape = .waypoint, schedule: [Float] = Waypoint.schedule, dtype: DType = .bfloat16) {
         w = weights; self.shape = shape; self.dtype = dtype
@@ -90,7 +91,7 @@ public final class WaypointPlayer {
     }
 
     private func run(_ x: MLXArray, _ sigma: Float, _ ctrl: MLXArray, _ tables: (MLXArray, MLXArray), _ ctx: [(MLXArray, MLXArray)]) -> [MLXArray] {
-        guard let l = levels[sigma] else { fatalError("No level for noise \(sigma)") }
+        guard let l = levels[sigma] else { preconditionFailure("Noise level \(sigma) has to be in the schedule given to WaypointPlayer") }
         var a = [x, ctrl, tables.0, tables.1] + l.rows + l.out
         for (k, v) in ctx { a.append(k); a.append(v) }
         // (the first chunk of a rebuilt memory is always one the long-memory layers keep)

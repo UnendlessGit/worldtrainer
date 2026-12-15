@@ -114,7 +114,7 @@ extension WaypointTrainer {
                 if timed > 0 { secondsPerStep = Date().timeIntervalSince(clock) / Double(timed) }
                 job.emit(.progress(WorldProgress(step: step, totalSteps: max(total, step), runStart: runStart, loss: Double(recent.suffix(50).reduce(0, +)) / Double(min(50, recent.count)), learningRate: rate,
                                                  secondsPerStep: secondsPerStep, gameSecondsPerSecond: secondsPerStep > 0 ? Double(chunks) * span / secondsPerStep : 0,
-                                                 passes: chunksSeen / Double(max(1, data.totalChunks)), peakMemoryGB: Double(Memory.peakMemory) / 1e9)))
+                                                 passes: chunksSeen / Double(max(1, data.totalChunks)), peakMemoryGB: Double(Memory.peakMemory) / 1e9, phase: .picture)))
             }
         }
         guard step > first else { return }
