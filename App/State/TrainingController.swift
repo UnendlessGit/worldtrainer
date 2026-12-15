@@ -177,7 +177,7 @@ final class TrainingController {
 
     private func end(_ p: TrainingPhase, _ error: String? = nil) {
         phase = p
-        pausing = false
+        pausing = false; underneath = nil
         if let error { errorMessage = error }
         if let id = jobWorldID { ownJobEnded[id] = Date() }
         message = ""
@@ -243,6 +243,17 @@ final class TrainingController {
         guard !data(for: d).train.isEmpty else { return nil }
         let measured = known?.secondsPerStep() != nil || SystemInfo.chipName.contains("M3 Max")
         return plan(d).seconds(d, measured: { known?.secondsPerStep(in: $0) }).aboutDuration + (measured ? "" : " on an M3 Max")
+    }
+
+    /// What pressing Continue does, for the shown world: finish the run that was stopped, or add another one.
+    func next(_ e: WorldEntry) -> String? {
+        guard e.isTrained, shownWorldID == e.id, let p = history.last else { return nil }
+        // The trainer goes on with a stopped run as long as it has its plan and the settings are the same.
+        if p.step < p.totalSteps, FileManager.default.fileExists(atPath: e.package.url.appendingPathComponent("run.json").path) {
+            let left = Self.secondsLeft(p, now: history.secondsPerStep(in: p.stage) ?? RunPlan.pace(p.stage, e.definition), e.definition, history: history)
+            return "Goes on where it stopped: \((p.totalSteps - p.step).formatted()) steps to go, \(left.aboutDuration). With other training settings it starts a new run from here."
+        }
+        return "Adds another run of \(plan(e.definition).total.formatted()) steps" + (duration(e.definition).map { ", \($0)" } ?? "")
     }
 
     /// Why this world can't start training now (nil = it can).
@@ -315,12 +326,37 @@ final class TrainingController {
         }
     }
 
-    /// Asked to pause, and finishing the step it is on.
+    /// Asked to pause; the engine hasn't answered yet.
     private(set) var pausing = false
-    /// Preparing the recordings can't be paused (only stopped).
-    var canPause: Bool { isActive && phase != .paused && stage != .preparing }
-    func pause() { guard canPause else { return }; engine()?.control("pause") { _ in }; pausing = true; message = "Pausing after this step…" }
-    func resume() { guard isActive else { return }; pausing = false; engine()?.control("resume") { _ in }; message = "Going on…" }
+    /// What the engine was doing when it was paused. It says nothing while it waits, so being paused is
+    /// remembered here, and what it reports about the step it was still finishing doesn't end the pause.
+    @ObservationIgnored private var underneath: TrainingPhase?
+    var canPause: Bool { isActive && phase != .paused }
+
+    func pause() {
+        guard canPause, !pausing, !stopping else { return }
+        pausing = true; message = "Pausing after this step…"
+        engine()?.control("pause") { [weak self] ok in
+            DispatchQueue.main.async { MainActor.assumeIsolated {
+                guard let self, self.isActive, self.pausing else { return }
+                self.pausing = false; self.message = ""
+                if ok { self.underneath = self.phase; self.phase = .paused; self.syncActivity() }
+            } }
+        }
+    }
+
+    func resume() {
+        guard isActive else { return }
+        pausing = false; message = "Going on…"
+        engine()?.control("resume") { [weak self] _ in
+            DispatchQueue.main.async { MainActor.assumeIsolated {
+                guard let self, self.phase == .paused else { return }
+                self.phase = self.underneath ?? self.stage ?? .training; self.underneath = nil; self.message = ""
+                self.syncActivity()
+            } }
+        }
+    }
+
     /// Asked to stop: whatever ends the job now isn't a failure.
     @ObservationIgnored private var stopping = false
     func stop() { guard isActive else { return }; stopping = true; engine()?.control("stop") { _ in }; message = "Stopping and saving…" }
@@ -344,9 +380,11 @@ final class TrainingController {
         switch e {
         case .phase(let p, let m):
             message = m
-            if p == .paused || !p.isActive { pausing = false }
+            if !p.isActive { pausing = false }
             if [.preparing, .training, .selfPlay, .picture].contains(p) { stage = p }
-            if p.isActive { phase = p; syncActivity() } else { end(p); message = m }
+            if !p.isActive { end(p); message = m }
+            else if phase == .paused, p != .paused { underneath = p; message = "" }
+            else { phase = p; syncActivity() }
         case .preparation(let p): preparation = p
         case .facts(let f): if let id = jobWorldID { worlds.update(id) { $0.facts = f } }
         case .progress(let p):

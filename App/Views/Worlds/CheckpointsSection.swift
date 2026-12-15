@@ -23,7 +23,7 @@ struct CheckpointsSection: View {
                 if entry.stillLearning(entry.playCheckpoint) {
                     NoteBanner(text: CheckpointInfo.stillLearningNote + " Go on training: practising comes right after learning the game.", symbol: "hourglass")
                 }
-                Rows(footer: "Play uses the best one unless you choose another. The long-play score says how far it drifts from the real game in ten seconds on its own: 0 is identical, 1 is two random moments. Deleted checkpoints go to the Trash.") {
+                Rows(footer: "Play uses the best one unless you choose another. The long-play score says how far it drifts from the real game in up to ten seconds on its own: 0 is identical, 1 is two random moments. Deleted checkpoints go to the Trash.") {
                     ForEach(entry.checkpoints) { c in row(c, used: c.name == playing) }
                 }
                 HStack(spacing: 8) {

@@ -355,7 +355,7 @@ enum SelfTest {
         check((r?.heldOutRecordings.count ?? 0) >= 1 && (r?.trainRecordings.count ?? 0) >= 2 && Set(r!.trainRecordings).isDisjoint(with: r!.heldOutRecordings), "sends \(r?.trainRecordings.count ?? 0) to learn from and \(r?.heldOutRecordings.count ?? 0) held out")
         check(t.blocked(store.entry(empty.id)!) != nil, "can't be started twice")
         await engine.send(.phase(.preparing, "")); await engine.send(.preparation(.init(done: 3, total: 9, current: "x")))
-        check(t.footerLine == "Preparing recordings 33%" && !t.canPause, "shows how far the preparation is")
+        check(t.footerLine == "Preparing recordings 33%" && t.canPause, "shows how far the preparation is")
         await engine.send(.facts(WorldFacts(mouseScale: 0.1, aspect: 1.7, controls: [UsedControl(index: 87, share: 0.5)], usesMouse: false, seconds: 10, recordings: 3)))
         check(store.entry(empty.id)?.definition.facts?.aspect == 1.7, "keeps what it learned about the game")
         await engine.send(.phase(.training, ""))
@@ -366,6 +366,8 @@ enum SelfTest {
         await engine.send(.phase(.training, ""))
         t.pause(); check(t.pausing, "pause is asked for")
         await engine.settle(); check(t.phase == .paused && !t.pausing && t.secondsLeft == nil, "and done")
+        await engine.send(.phase(.validating, "")); await engine.send(.phase(.training, ""))
+        check(t.phase == .paused, "what the engine still finishes doesn't end the pause")
         t.resume(); await engine.settle(); check(t.phase == .training, "goes on")
         t.stop(); await engine.settle(); check(t.phase == .stopped && !t.isActive, "stops")
         check(t.errorMessage == nil, "without an error")
@@ -393,7 +395,9 @@ enum SelfTest {
         private var done: (() -> Void)?
         func submit(_ r: Data, reply: @escaping (String?) -> Void) { request = try? JSONDecoder().decode(WorldTrainingRequest.self, from: r); reply(request == nil ? "bad request" : nil) }
         func control(_ command: String, reply: @escaping (Bool) -> Void) {
-            receiver.receive(TrainingEvent.phase(command == "pause" ? .paused : command == "resume" ? .training : .stopped, "").encoded()); reply(true)
+            // Like the real one, it says nothing about being paused.
+            if command == "stop" { receiver.receive(TrainingEvent.phase(.stopped, "").encoded()) }
+            reply(true)
             // Like the real one, it is free for the next job only a moment after the last event.
             if command == "stop" { DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { self.done?(); self.done = nil } }
         }
@@ -449,6 +453,7 @@ enum SelfTest {
         guard let w = app.worlds.worlds.first(where: { $0.name == name }) else { print("no such world"); exit(1) }
         let t = app.training
         app.selectedWorldID = w.id; app.tab = .training
+        if let g = LaunchMode.value("--memory").flatMap(Double.init) { app.settings.stored.trainingMemoryGB = g }
         let minutes = LaunchMode.value("--minutes").flatMap(Double.init) ?? 10
         if LaunchMode.has("--prepare-only") {
             // Light on the graphics chip: the engine, its events and stopping, without a training step.
@@ -460,6 +465,19 @@ enum SelfTest {
             t.start(w)
             check(await wait(60) { t.preparation != nil || !t.isActive } && t.isActive, "and it can start again right away (\(t.errorMessage ?? "no error"))")
             await t.stopAndWait(timeout: 120)
+            print(failures == 0 ? "all passed" : "\(failures) failed")
+            exit(failures == 0 ? 0 : 1)
+        }
+        if LaunchMode.value("--whole") != nil {
+            // The whole run, through every stage, to the end.
+            var seen: [TrainingPhase] = []
+            t.start(w)
+            let done = await wait(minutes * 60) { if let s = t.stage, seen.last != s { seen.append(s); print("note  \(s.title) from step \(t.live?.step ?? 0), \(t.secondsLeft.map(\.roughDuration) ?? "–") left") }; return !t.isActive }
+            check(done && t.phase == .finished, "finishes (\(t.phase?.title ?? "–") \(t.errorMessage ?? ""))")
+            check(seen == [.preparing, .training, .selfPlay, .picture], "every stage was shown: \(seen.map(\.rawValue))")
+            check(Set(t.history.loss.map(\.stage)).count == 3 && !t.history.metrics(in: .training).isEmpty && !t.history.metrics(in: .selfPlay).isEmpty, "losses for \(t.history.loss.count) stages, \(t.history.metrics.count) checks")
+            let e = app.worlds.entry(w.id)!
+            check(e.best != nil && !e.package.previews().isEmpty, "a best checkpoint and \(e.package.previews().count) previews")
             print(failures == 0 ? "all passed" : "\(failures) failed")
             exit(failures == 0 ? 0 : 1)
         }

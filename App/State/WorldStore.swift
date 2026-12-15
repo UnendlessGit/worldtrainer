@@ -163,7 +163,8 @@ final class WorldStore {
     func reset(_ e: WorldEntry) {
         let p = e.package, fm = FileManager.default
         do {
-            for u in [p.checkpointsURL, p.pictureURL, p.logURL, p.previewsURL, p.momentsURL] where fm.fileExists(atPath: u.path) {
+            // run.json: where the trainer keeps the plan of a run that was stopped halfway
+            for u in [p.checkpointsURL, p.pictureURL, p.logURL, p.previewsURL, p.momentsURL, p.url.appendingPathComponent("run.json")] where fm.fileExists(atPath: u.path) {
                 try fm.trashItem(at: u, resultingItemURL: nil)
             }
             lastError = nil

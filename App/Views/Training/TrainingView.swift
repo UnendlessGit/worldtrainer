@@ -79,7 +79,7 @@ struct TrainingView: View {
                         Button { tc.resume() } label: { Label("Resume", systemImage: "play.fill") }.buttonStyle(.atPrimary)
                     } else {
                         Button { tc.pause() } label: { Label("Pause", systemImage: "pause.fill") }.buttonStyle(.atPrimary).disabled(!tc.canPause || tc.pausing)
-                            .help(tc.stage == .preparing ? "The recordings are being prepared. Stopping now keeps what is ready." : "Frees the graphics chip until you go on")
+                            .help("Frees the graphics chip until you go on")
                     }
                     Button("Stop") { tc.stop() }.buttonStyle(.atDestructive).help("Saves a checkpoint and ends this run. You can continue later.")
                 } else {
@@ -87,7 +87,7 @@ struct TrainingView: View {
                     Button { tc.start(entry) } label: { Label(entry.isTrained ? "Continue training" : "Start training", systemImage: "play.fill") }
                         .buttonStyle(.atPrimary)
                         .disabled(reason != nil)
-                        .help(reason ?? "")
+                        .help(reason ?? tc.next(entry) ?? "")
                 }
             }
             .fixedSize()
@@ -100,7 +100,7 @@ struct TrainingView: View {
         if tc.isActive, tc.jobWorldID != entry.id { return "Another world is training" }
         if isElsewhere(entry) { return "Training outside the app" }
         if let p = tc.phase, tc.jobWorldID == entry.id { return tc.message.isEmpty ? p.title : tc.message }
-        return entry.isTrained ? "Trained \(entry.trainedSteps.formatted()) steps" : "Ready"
+        return entry.isTrained ? "Trained \(max(entry.trainedSteps, tc.history.last?.step ?? 0).formatted()) steps" : "Ready"
     }
 
     private func dataLine(_ entry: WorldEntry) -> String {
@@ -143,7 +143,7 @@ struct TrainingView: View {
                     }
                 }
                 .frame(height: 4)
-                Text(timeLeft(entry).map { "steps · \($0) left" } ?? (p == nil ? tc.duration(entry.definition).map { "steps · \($0)" } : nil) ?? "steps").font(Theme.font(12)).foregroundStyle(Theme.muted)
+                Text(timeLeft(entry).map { "steps · \($0) left" } ?? (p == nil ? tc.duration(entry.definition).map { "steps · \($0)" } : p!.step >= p!.totalSteps ? "steps · finished" : nil) ?? "steps").font(Theme.font(12)).foregroundStyle(Theme.muted)
             }
             .padding(22).frame(maxWidth: .infinity, alignment: .leading)
             divider
@@ -317,7 +317,7 @@ struct LastCheckCard: View {
                 }
                 LazyVGrid(columns: [GridItem(.flexible(), spacing: 10, alignment: .top), GridItem(.flexible(), spacing: 10, alignment: .top)], spacing: 14) {
                     if long {
-                        metric("Long-play score", String(format: "%.3f", metrics.heldOut), "Ten seconds on its own. 0 is identical to the real game, 1 is two random moments\(trend(metrics.heldOut, before?.heldOut)).")
+                        metric("Long-play score", String(format: "%.3f", metrics.heldOut), "Playing on its own\(metrics.longPlay.map(\.seconds).max().map { " for up to \(Self.seconds($0))" } ?? ""). 0 is identical to the real game, 1 is two random moments\(trend(metrics.heldOut, before?.heldOut)).")
                     } else {
                         metric("Next pictures", String(format: "%.4f", metrics.heldOut), "Error on recordings it never saw. Lower is better\(trend(metrics.heldOut, before?.heldOut)).")
                     }

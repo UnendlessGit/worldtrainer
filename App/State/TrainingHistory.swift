@@ -127,7 +127,8 @@ struct RunPlan: Equatable {
             let n = steps(in: s), todo = min(n, max(0, before + n - done))
             before += n
             guard todo > 0 else { continue }
-            left += Double(todo) * (measured(s) ?? Self.pace(s, d) * known)
+            // Sharpening takes the same for every size of world, so a small one's pace says nothing about it.
+            left += Double(todo) * (measured(s) ?? Self.pace(s, d) * (s == .picture && d.engine == .scratch ? 1 : known))
         }
         return left
     }

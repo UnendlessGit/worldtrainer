@@ -264,7 +264,6 @@ struct TrainingNote: View {
                     }
                     Spacer(minLength: 8)
                     Button(t.pausing ? "Pausing…" : "Pause training now") { t.pause() }.buttonStyle(.atSmall).disabled(!t.canPause || t.pausing)
-                        .help(t.canPause ? "" : "The recordings are still being prepared, which can't be paused")
                 }
                 .padding(.horizontal, 18).padding(.vertical, 14)
                 .background(Theme.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
