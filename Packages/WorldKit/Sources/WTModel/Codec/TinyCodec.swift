@@ -80,6 +80,18 @@ public final class TinyCodec {
 
     public func decode(_ z: MLXArray) -> MLXArray { clip(Self.decode(z.asType(dtype), weights: w, state: &decoderState), min: 0, max: 1) }
 
+    // MARK: One frame at a time (each coded as a tiny still clip, no delay)
+
+    /// RGB frames [n, H, W, 3] → one latent each.
+    public func encodeStills(_ frames: MLXArray) -> MLXArray { encode(repeated(frames, count: 4, axis: 0)) }
+    /// One latent per frame → RGB frames [n, H, W, 3].
+    public func decodeStills(_ z: MLXArray) -> MLXArray {
+        let x = decode(z)
+        return x.reshaped([z.dim(0), 4] + x.shape.dropFirst())[0..., 3]
+    }
+    public func encode(_ f: MLXArray, framesPerChunk n: Int) -> MLXArray { n == 1 ? encodeStills(f) : encode(f) }
+    public func decode(_ z: MLXArray, framesPerChunk n: Int) -> MLXArray { n == 1 ? decodeStills(z) : decode(z) }
+
     /// Gets the decoder's memory ready before the first chunk of a session (its first pictures are wrong without it).
     public func primeDecoder(_ z: MLXArray) {
         decoderState = State()

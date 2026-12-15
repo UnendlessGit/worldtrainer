@@ -37,7 +37,7 @@ enum GraphParity {
         let t = Date()
         try store.prepare(Array(recs), codec: try TinyCodec(url: URL(fileURLWithPath: vae)), cancelled: { false }, progress: { if $0.done % 20 == 0 { print($0.done, "/", $0.total) } }, problem: { print($0) })
         let ids = recs.compactMap { try? RecordingIO.readMeta($0).id }
-        let files = ids.flatMap { id in LatentStore.phases.indices.compactMap { try? LatentFile(store.url(id, phase: $0)) } }
+        let files = ids.flatMap { id in store.phases.indices.compactMap { try? LatentFile(store.url(id, phase: $0)) } }
         let s = ClipSampler(files, seed: 1)
         print(String(format: "%d files, %d chunks in %.0f s. mouse scale %.5f, aspect %.3f", files.count, s.totalChunks, Date().timeIntervalSince(t), s.mouseScale, s.aspect))
         print(s.controls.prefix(8).map { "\(ControlMap.label($0.index)) \(Int($0.share * 100))%" })

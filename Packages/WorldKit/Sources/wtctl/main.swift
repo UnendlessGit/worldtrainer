@@ -29,7 +29,7 @@ do {
             f.append(b); return i < 60
         }
         SmoothMotionCheck.run(frames: f, width: 512, height: 256)
-    case "make-world": try PlayTest.make(option("folder") ?? ".", name: option("name") ?? "Test")
+    case "make-world": try PlayTest.make(option("folder") ?? ".", name: option("name") ?? "Test", options: option)
     case "play":
         try await PlayTest.run(world: option("world") ?? "", recording: option("recording") ?? "", at: Double(option("at") ?? "10")!, seconds: Double(option("seconds") ?? "10")!,
                                keys: (option("keys") ?? "w").split(separator: ",").map(String.init), record: option("record").flatMap(PlayRecordingKind.init), out: option("out") ?? ".",

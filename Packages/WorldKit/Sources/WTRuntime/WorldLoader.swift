@@ -42,13 +42,18 @@ public enum WorldLoader {
             return WaypointDrawer(player: WaypointPlayer(weights: w), codec: try TinyCodec(url: need(.codec), decoder: picture),
                                   mouseScale: d.facts?.mouseScale ?? 0.02)
         case .scratch:
-            throw WorldModelError.unsupported("From-scratch worlds aren't ready to play yet.")
+            guard let name else { throw WorldModelError.noData("“\(d.name)” has to be trained before you can play it.") }
+            let a = d.scratch, shape = WorldShape.scratch(dim: a.dim, layers: a.layers, memory: a.context)
+            return WaypointDrawer(player: WaypointPlayer(weights: try loadArrays(url: package.weights(name)).mapValues { $0.asType(.bfloat16) }, shape: shape),
+                                  codec: try TinyCodec(url: need(.codec), decoder: picture), mouseScale: d.facts?.mouseScale ?? 0.02)
         }
     }
 }
 
 final class WaypointDrawer: WorldDrawer {
-    let framesPerChunk = WorldShape.waypoint.framesPerChunk, width = 512, height = 256, contextChunks = 16
+    let width = 512, height = 256
+    var framesPerChunk: Int { player.shape.framesPerChunk }
+    var contextChunks: Int { player.shape.localWindow }
     private let player: WaypointPlayer, codec: TinyCodec, mouseScale: Float
     /// Everything seen and drawn lately, so play can rewind and moments can be saved.
     private var latents: [Int: MLXArray] = [:], rows: [Int: [Float]] = [:]
@@ -62,7 +67,7 @@ final class WaypointDrawer: WorldDrawer {
         player.reset(); latents = [:]; rows = [:]
         let f = frames.asType(.float32) / 255
         codec.primeEncoder(f[0])
-        let z = codec.encode(f)
+        let z = codec.encode(f, framesPerChunk: framesPerChunk)
         eval(z)
         for j in 0 ..< z.dim(0) {
             let r = Waypoint.controlRow(controls[j].values, mouseScale: mouseScale)
@@ -78,7 +83,7 @@ final class WaypointDrawer: WorldDrawer {
         let z = player.next(control: r, schedule: Waypoint.playSchedule(steps: steps))
         latents[t] = z; rows[t] = r
         latents[t - Self.kept] = nil; rows[t - Self.kept] = nil
-        return Self.bgra(codec.decode(z.expandedDimensions(axis: 0)))
+        return Self.bgra(codec.decode(z.expandedDimensions(axis: 0), framesPerChunk: framesPerChunk))
     }
     func settle() { player.settle() }
 
@@ -98,7 +103,7 @@ final class WaypointDrawer: WorldDrawer {
 
     func export() -> [String: MLXArray] {
         let p = position
-        let keep = latents.keys.filter { $0 < p && (p - $0 <= 32 || ($0 % player.shape.globalDilation == 0 && p - $0 <= 160)) }.sorted()
+        let keep = latents.keys.filter { $0 < p && (p - $0 <= player.shape.localWindow * 2 || ($0 % player.shape.globalDilation == 0 && p - $0 <= player.shape.globalWindow + player.shape.localWindow * 2)) }.sorted()
         return ["position": MLXArray(Int32(p)), "index": MLXArray(keep.map(Int32.init)), "latents": stacked(keep.map { latents[$0]! }).asType(.float16),
                 "controls": MLXArray(keep.flatMap { rows[$0]! }, [keep.count, ControlVector.width])]
     }

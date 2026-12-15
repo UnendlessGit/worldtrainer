@@ -19,7 +19,7 @@ final class SessionRecorder {
     private var thumbnail: CGImage?
     private var meta: RecordingMeta
 
-    init(kind: PlayRecordingKind, folder: URL, name: String, fps: Double, width: Int, height: Int, worldName: String, appVersion: String) throws {
+    init(kind: PlayRecordingKind, folder: URL, name: String, fps: Double, width: Int, height: Int, worldName: String, appVersion: String, held: [InputEventRecord]) throws {
         self.kind = kind; self.fps = fps; self.width = width; self.height = height
         let safe = name.replacingOccurrences(of: "/", with: "-").replacingOccurrences(of: ":", with: ".")
         let ext = kind == .video ? "mp4" : RecordingPackage.fileExtension
@@ -45,6 +45,8 @@ final class SessionRecorder {
                              target: CaptureTargetInfo(kind: .window, appBundleID: WorldTrainerInfo.bundleIdentifier, appName: WorldTrainerInfo.appName, title: worldName),
                              captureWidth: width, captureHeight: height, sourceRect: CodableRect(x: 0, y: 0, width: Double(width), height: Double(height)),
                              captureFPS: Int(fps.rounded()), showsCursor: false, input: inputs, task: "", tags: ["generated"])
+        // Keys already down when recording starts count as pressed from its first moment.
+        if kind == .recording { for e in held { events.append(BinaryRecords.encode(e)); eventCount += 1 } }
     }
 
     func add(_ e: InputEventRecord) { guard kind == .recording else { return }; lock.withLock { if count > 0 { pending.append(e) } } }

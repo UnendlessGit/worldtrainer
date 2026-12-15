@@ -16,7 +16,7 @@ guard let f0 = frames.first, let f1 = frames.last else { exit(3) }
 let start = Double(f0.timeNs) / 1e9 + phase / fps
 let chunks = max(0, Int((Double(f1.timeNs) / 1e9 - start) * fps) / n)
 let crop = TitleBarFinder.crop(for: rec)
-let controls = ControlTimeline.build(events: events, start: start, fps: fps, framesPerChunk: n, chunks: chunks)
+let controls = ControlTimeline.build(events: events, start: start, fps: fps, framesPerChunk: n, chunks: chunks, lag: n - 1)
 let excluded = (0 ..< chunks).map { j in
     let t = start + Double(j * n) / fps, e = t + Double(n) / fps
     return ann.excluded.contains { $0.start < e && $0.end > t } ? 1 : 0
@@ -28,6 +28,7 @@ let out = FileHandle.standardOutput
 out.write(line)
 if a.contains("--info") { exit(0) }
 out.write(controls.flatMap(\.values).withUnsafeBytes { Data($0) })
+if a.contains("--controls") { exit(0) }
 let total = chunks * n
 signal(SIGPIPE, SIG_DFL)
 try FrameExtractor(width: w, height: h).extract(rec, fps: fps, start: start, crop: crop) { tick, rgb in

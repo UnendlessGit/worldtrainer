@@ -30,8 +30,10 @@ public struct RecordingView {
     }
     public func chunks(from start: Double, framesPerChunk n: Int) -> Int { max(0, Int((last - start) * picture.fps) / n) }
     public func controls(from start: Double, chunks: Int, framesPerChunk n: Int) -> [ControlVector] {
-        ControlTimeline.build(events: events, start: start, fps: picture.fps, framesPerChunk: n, chunks: chunks)
+        ControlTimeline.build(events: events, start: start, fps: picture.fps, framesPerChunk: n, chunks: chunks, lag: Self.lag(framesPerChunk: n))
     }
+    /// How many frames behind its input the codec shows: 3 for chunks of 4, none when each frame is coded alone.
+    public static func lag(framesPerChunk n: Int) -> Int { n - 1 }
     public func isLeftOut(from a: Double, to b: Double) -> Bool { annotations.excluded.contains { $0.start < b && $0.end > a } }
 
     /// Frames at the world's size and rate, masks painted black.

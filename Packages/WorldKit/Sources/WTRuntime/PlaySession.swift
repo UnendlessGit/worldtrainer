@@ -77,7 +77,7 @@ public final class PlaySession: @unchecked Sendable {
         guard w > 0 else { throw WorldModelError.unsupported("The world hasn't started yet.") }
         guard !isRecording else { return }
         let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0"
-        let r = try SessionRecorder(kind: kind, folder: folder, name: name, fps: f, width: w, height: h, worldName: n, appVersion: "WorldTrainer \(version)")
+        let r = try SessionRecorder(kind: kind, folder: folder, name: name, fps: f, width: w, height: h, worldName: n, appVersion: "WorldTrainer \(version)", held: input.heldEvents)
         input.onEvent = { [weak r] in r?.add($0) }
         lock.withLock { recorder = r }
     }

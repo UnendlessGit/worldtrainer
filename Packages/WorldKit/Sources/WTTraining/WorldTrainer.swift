@@ -59,11 +59,10 @@ public final class WorldTrainer {
             let d = try package.read()
             Memory.memoryLimit = Int(request.memoryLimitGB * 1_073_741_824)
             Memory.cacheLimit = 2 << 30
-            switch d.engine {
-            case .waypoint: try WaypointTrainer(self, d).run()
-            case .scratch: throw WorldModelError.unsupported("From-scratch training isn't available yet.")
-            }
+            try WaypointTrainer(self, d).run()
             emit(.phase(control.isStopped ? .stopped : .finished, ""))
+        } catch is CancellationError {
+            emit(.phase(.stopped, ""))
         } catch {
             let m = (error as? LocalizedError)?.errorDescription ?? "\(error)"
             emit(.failed(m)); emit(.phase(.failed, m))
@@ -81,7 +80,8 @@ public final class WorldTrainer {
     /// Prepares every recording (skipping what is ready) and opens it for sampling.
     func prepareData(_ d: WorldDefinition, codec: TinyCodec) throws -> (train: ClipSampler, held: ClipSampler?) {
         emit(.phase(.preparing, ""))
-        let store = try LatentStore(cacheRoot: request.cacheRoot, picture: d.picture)
+        let n = d.engine.framesPerChunk, least = d.engine == .waypoint ? 16 : d.scratch.context + 16
+        let store = try LatentStore(cacheRoot: request.cacheRoot, picture: d.picture, framesPerChunk: n)
         let held = Set(request.heldOutRecordings)
         try store.prepare(request.trainRecordings + request.heldOutRecordings, codec: codec, cancelled: { self.control.wait(); return self.control.isStopped },
                           progress: { self.emit(.preparation($0)) }, problem: { self.emit(.log($0)) })
@@ -92,12 +92,12 @@ public final class WorldTrainer {
                 return phases.compactMap { try? LatentFile(store.url(id, phase: $0)) }
             }
         }
-        let train = ClipSampler(open(request.trainRecordings.filter { !held.contains($0) }, phases: 0 ..< 2), mouseScale: d.facts?.mouseScale, seed: 1)
-        guard train.totalChunks > 0, train.longest >= 16 else { throw WorldModelError.noData("There isn't enough footage to learn from. Record at least a few clips longer than \(Int(16 * 4 / d.picture.fps)) seconds.") }
+        let train = ClipSampler(open(request.trainRecordings.filter { !held.contains($0) }, phases: 0 ..< store.phases.count), mouseScale: d.facts?.mouseScale, seed: 1)
+        guard train.totalChunks > 0, train.longest >= least else { throw WorldModelError.noData("There isn't enough footage to learn from. Record at least a few clips longer than \(Int((Double(least * n) / d.picture.fps).rounded(.up))) seconds.") }
         let h = open(request.heldOutRecordings, phases: 0 ..< 1)
-        let heldOut = h.contains { $0.chunks >= 16 } ? ClipSampler(h, mouseScale: train.mouseScale, seed: 2) : nil
+        let heldOut = h.contains { $0.chunks >= least } ? ClipSampler(h, mouseScale: train.mouseScale, seed: 2) : nil
         save(facts: WorldFacts(mouseScale: train.mouseScale, aspect: train.aspect, controls: train.controls, usesMouse: train.usesMouse,
-                               seconds: Double(train.totalChunks) / 2 * 4 / d.picture.fps, recordings: request.trainRecordings.count))
+                               seconds: Double(train.totalChunks * n) / Double(store.phases.count) / d.picture.fps, recordings: request.trainRecordings.count))
         return (train, heldOut)
     }
 }

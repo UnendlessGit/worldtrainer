@@ -6,8 +6,13 @@ public struct CheckpointInfo: Codable, Hashable, Sendable, Identifiable {
     public var date: Date
     /// Held-out score when it was saved (lower is better).
     public var heldOut: Double?
+    /// false while a pretrained world is still "Learning the game": it plays like the untrained
+    /// model until "Practising long play" has begun. nil or true = plays what it learned.
+    public var playable: Bool?
     public var id: String { name }
-    public init(name: String, step: Int, date: Date = Date(), heldOut: Double? = nil) { self.name = name; self.step = step; self.date = date; self.heldOut = heldOut }
+    public init(name: String, step: Int, date: Date = Date(), heldOut: Double? = nil, playable: Bool? = nil) {
+        self.name = name; self.step = step; self.date = date; self.heldOut = heldOut; self.playable = playable
+    }
     public var isBest: Bool { name == WorldPackage.best }
 }
 

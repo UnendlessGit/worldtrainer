@@ -1,0 +1,373 @@
+import Foundation
+import IOKit
+import Observation
+import WTCore
+
+/// Receives engine events on the XPC connection.
+final class EngineEventReceiver: NSObject, EngineClientProtocol {
+    let handler: (TrainingEvent) -> Void
+    init(_ handler: @escaping (TrainingEvent) -> Void) { self.handler = handler }
+    func receive(_ event: Data) { if let e = TrainingEvent.decode(event) { handler(e) } }
+}
+
+/// Starts and follows training in the XPC engine, and shows any world's past training from its log.
+@MainActor @Observable
+final class TrainingController {
+    @ObservationIgnored private let settings: AppSettings
+    @ObservationIgnored private let worlds: WorldStore
+    @ObservationIgnored private let library: LibraryStore
+    @ObservationIgnored private let downloads: DownloadCenter
+    @ObservationIgnored private var connection: NSXPCConnection?
+
+    private(set) var jobWorldID: UUID?
+    private(set) var phase: TrainingPhase?
+    /// Where the run is among the four stages (checks, saves and pauses don't change it).
+    private(set) var stage: TrainingPhase?
+    private(set) var message = ""
+    private(set) var preparation: PreparationProgress?
+    private(set) var logs: [String] = []
+    /// The running job's newest step (also while another world is shown).
+    private(set) var live: WorldProgress?
+    /// Seconds per step over the last steps, for the time left.
+    @ObservationIgnored private var recentPace: [Double] = []
+    /// Bumped when a new preview clip is ready.
+    private(set) var previewRevision = 0
+    var errorMessage: String?
+
+    /// The world whose history is loaded (the one shown in Training).
+    private(set) var shownWorldID: UUID?
+    private(set) var history = TrainingHistory()
+    /// Another process (the command line, or a copy of the app) is training the shown world now.
+    private(set) var trainedElsewhere = false
+
+    private(set) var gpuUtilization: Double?
+    private(set) var thermal = ProcessInfo.processInfo.thermalState
+    @ObservationIgnored private let reader = TrainingLogReader()
+    @ObservationIgnored private var monitor: Timer?
+    @ObservationIgnored private var ownJobEnded: [UUID: Date] = [:]
+    /// Called when a job ends (nil = it went fine or was stopped).
+    @ObservationIgnored private var onEnd: [() -> Void] = []
+    /// Held while a job runs. Without it macOS App Naps this app when its window is hidden or
+    /// covered, and the XPC engine loses priority with it (measured in AgentTrainer: 2× slower).
+    @ObservationIgnored private var activity: NSObjectProtocol?
+
+    init(settings: AppSettings, worlds: WorldStore, library: LibraryStore, downloads: DownloadCenter) {
+        self.settings = settings; self.worlds = worlds; self.library = library; self.downloads = downloads
+        monitor = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.tick() }
+        }
+    }
+
+    // MARK: State
+
+    var isActive: Bool { phase?.isActive == true }
+    func isTraining(_ id: UUID?) -> Bool { isActive && id != nil && jobWorldID == id }
+
+    var footerLine: String? {
+        guard isActive else { return nil }
+        if phase == .paused { return "Training paused" }
+        if stage == .preparing {
+            return "Preparing recordings" + (preparedShare.map { " \(Int($0 * 100))%" } ?? "")
+        }
+        guard let p = live else { return phase?.title }
+        return "Training \(Int(min(1, max(0, p.fraction)) * 100))%" + (secondsLeft.map { " · \($0.roughDuration) left" } ?? "")
+    }
+
+    /// How much of the recordings is prepared. (The engine counts in its own pieces, not recordings.)
+    var preparedShare: Double? { preparation.flatMap { $0.total > 0 ? min(1, Double($0.done) / Double($0.total)) : nil } }
+
+    var secondsLeft: Double? {
+        guard isActive, phase != .paused, stage != .preparing, let p = live, !recentPace.isEmpty else { return nil }
+        return Double(max(0, p.totalSteps - p.step)) * recentPace.reduce(0, +) / Double(recentPace.count)
+    }
+
+    private func tick() {
+        // Only publish changes, so an idle window doesn't redraw every second.
+        let t = ProcessInfo.processInfo.thermalState
+        if t != thermal { thermal = t }
+        guard watching else { return }
+        let g = GPUMonitor.utilization()
+        if g != gpuUtilization { gpuUtilization = g }
+        ticks += 1
+        if ticks % 2 == 0, let id = shownWorldID, !isTraining(id) { Task { await follow() } }
+    }
+    @ObservationIgnored private var ticks = 0
+    /// A world is open in Play (set by the app model).
+    @ObservationIgnored var playIsOpen: () -> Bool = { false }
+    /// The Training tab is on screen.
+    @ObservationIgnored var watching = false
+
+    // MARK: History
+
+    /// Shows a world's past training (from its log; live events go on top).
+    func show(_ e: WorldEntry) {
+        guard shownWorldID != e.id else { return }
+        shownWorldID = e.id
+        history = TrainingHistory()
+        trainedElsewhere = false
+        if !isActive { phase = nil; stage = nil; message = ""; preparation = nil; logs = []; errorMessage = nil }
+        Task { await follow(fromStart: true) }
+    }
+
+    func reload() { Task { await follow(fromStart: true) } }
+
+    /// Picks up new lines of the shown world's log, e.g. while the command line trains it.
+    private func follow(fromStart: Bool = false) async {
+        guard let id = shownWorldID, let e = worlds.entry(id) else { return }
+        let u = await reader.read(e.package.logURL, fromStart: fromStart)
+        guard id == shownWorldID else { return }
+        if u.restarted { history = TrainingHistory() }
+        if !u.lines.isEmpty { history.add(u.lines) }
+        let mine = isTraining(id) || (ownJobEnded[id].map { (u.modified ?? .distantPast) <= $0.addingTimeInterval(20) } ?? false)
+        let elsewhere = !mine && (u.modified.map { Date().timeIntervalSince($0) < 120 } ?? false) && !LaunchMode.isSnapshot
+        if elsewhere != trainedElsewhere { trainedElsewhere = elsewhere }
+        if !u.lines.isEmpty, elsewhere { previewRevision += 1 }
+    }
+
+    // MARK: Engine
+
+    /// From a job's start until the engine has cleaned up after it.
+    @ObservationIgnored private var engineBusy = false
+    @ObservationIgnored private var runID: UUID?
+    /// Self-tests put a pretend engine here.
+    @ObservationIgnored var engineForTests: EngineServiceProtocol?
+
+    private func engine() -> EngineServiceProtocol? {
+        if let engineForTests { return engineForTests }
+        if connection == nil {
+            let c = NSXPCConnection(serviceName: EngineXPC.serviceName)
+            c.remoteObjectInterface = NSXPCInterface(with: EngineServiceProtocol.self)
+            c.exportedInterface = NSXPCInterface(with: EngineClientProtocol.self)
+            c.exportedObject = EngineEventReceiver { [weak self] e in DispatchQueue.main.async { MainActor.assumeIsolated { self?.handle(e) } } }
+            c.setCodeSigningRequirement(EngineXPC.serviceRequirement)
+            c.invalidationHandler = { [weak self, weak c] in DispatchQueue.main.async { MainActor.assumeIsolated { self?.engineLost(c) } } }
+            c.interruptionHandler = { [weak self, weak c] in DispatchQueue.main.async { MainActor.assumeIsolated { self?.engineLost(c) } } }
+            c.resume()
+            connection = c
+        }
+        return connection?.remoteObjectProxyWithErrorHandler { [weak self] e in
+            DispatchQueue.main.async { MainActor.assumeIsolated { self?.engineFailed(e) } }
+        } as? EngineServiceProtocol
+    }
+
+    private func engineFailed(_ e: Error) {
+        engineBusy = false
+        guard isActive else { return }
+        end(.failed, "The training engine couldn't be reached: \(e.localizedDescription) Try again; if it keeps happening, reinstall WorldTrainer.")
+    }
+
+    func engineLost(_ c: NSXPCConnection?) {
+        guard c == nil || c === connection else { return }
+        connection?.invalidationHandler = nil
+        connection?.invalidate()
+        connection = nil
+        engineBusy = false
+        guard isActive else { return }
+        let saved = worlds.entry(jobWorldID)?.isTrained == true
+        end(.failed, "The training engine stopped unexpectedly, most likely because memory ran out. "
+            + (saved ? "The last checkpoint is safe: press Continue to go on from it." : "Nothing was saved yet, so training starts over.")
+            + " Closing other big apps, or a lower memory limit in Settings › Performance, helps.")
+    }
+
+    private func end(_ p: TrainingPhase, _ error: String? = nil) {
+        phase = p
+        pausing = false
+        if let error { errorMessage = error }
+        if let id = jobWorldID { ownJobEnded[id] = Date() }
+        message = ""
+        worlds.refresh()
+        syncActivity()
+        let waiting = onEnd; onEnd = []
+        waiting.forEach { $0() }
+    }
+
+    private func syncActivity() {
+        let running = isActive && phase != .paused
+        if running, activity == nil {
+            activity = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .latencyCritical], reason: "Training a world")
+        } else if !running, let a = activity {
+            ProcessInfo.processInfo.endActivity(a)
+            activity = nil
+        }
+    }
+
+    // MARK: Starting
+
+    /// What a world would train on now.
+    struct TrainingSet { var train: [LibraryRecording]; var heldOut: [LibraryRecording]; var noInputs: Int
+        var seconds: Double { train.reduce(0) { $0 + $1.meta.duration } }
+    }
+
+    func data(for d: WorldDefinition) -> TrainingSet {
+        let all = library.recordings(for: d)
+        let usable = all.filter { !$0.hasNoInputs }
+        let s = Self.split(usable, id: { $0.meta.id }, share: d.training.validationShare)
+        return TrainingSet(train: s.train, heldOut: s.heldOut, noInputs: all.count - usable.count)
+    }
+
+    /// Which recordings are held out. Decided by each recording's id alone, so adding more recordings
+    /// (or training again) never moves one from one side to the other. With three or more, at least
+    /// one is always held out.
+    nonisolated static func split<T>(_ items: [T], id: (T) -> UUID, share: Double) -> (train: [T], heldOut: [T]) {
+        guard items.count >= 3 else { return (items, []) }
+        let scored = items.map { ($0, place(id($0))) }
+        var held = Set(scored.indices.filter { scored[$0].1 < share })
+        if held.isEmpty { held = [scored.indices.min { scored[$0].1 < scored[$1].1 }!] }
+        if held.count > items.count / 2 { held = Set(held.sorted { scored[$0].1 < scored[$1].1 }.prefix(items.count / 2)) }
+        return (scored.indices.filter { !held.contains($0) }.map { items[$0] }, scored.indices.filter(held.contains).map { items[$0] })
+    }
+
+    /// 0..<1 from a recording's id (FNV-1a, so it is the same on every Mac and in every version).
+    nonisolated static func place(_ id: UUID) -> Double {
+        var h: UInt64 = 14695981039346656037
+        withUnsafeBytes(of: id.uuid) { for b in $0 { h = (h ^ UInt64(b)) &* 1099511628211 } }
+        h ^= h >> 32
+        return Double(h >> 11) / Double(1 << 53)
+    }
+
+    /// Why this world can't start training now (nil = it can).
+    func blocked(_ e: WorldEntry) -> String? {
+        if isActive { return jobWorldID == e.id ? "This world is training." : "Another world is training. Stop it first." }
+        if playIsOpen() { return "A world is open in Play, and training needs its graphics memory. Stop playing first." }
+        if trainedElsewhere, shownWorldID == e.id { return "Another process is training this world right now. Wait until it finishes." }
+        return nil
+    }
+
+    func start(_ e: WorldEntry, resumeFrom: String? = nil) {
+        guard blocked(e) == nil else { errorMessage = blocked(e); return }
+        let d = e.definition
+        let missing = downloads.missing(for: d.engine)
+        guard missing.isEmpty else {
+            errorMessage = "\(missing.map(\.title).joined(separator: " and ")) \(missing.count == 1 ? "isn't" : "aren't") downloaded yet. Download \(missing.count == 1 ? "it" : "them") below, then start."
+            return
+        }
+        let data = data(for: d)
+        guard !data.train.isEmpty else {
+            errorMessage = d.folders.isEmpty ? "Choose the folders to learn from in Worlds › \(e.name) › Data."
+                : data.noInputs > 0 ? "The chosen recordings are videos without keyboard and mouse, so there is nothing to learn the controls from. Choose other folders in Worlds › \(e.name) › Data."
+                : "The folders chosen for this world have no recordings yet. Record some gameplay in AgentTrainer, or choose other folders in Worlds › \(e.name) › Data."
+            return
+        }
+        let p = settings.paths
+        var req = WorldTrainingRequest(world: e.url, trainRecordings: data.train.map(\.url), heldOutRecordings: data.heldOut.map(\.url),
+                                       cacheRoot: p.cacheRoot, pretrainedRoot: p.pretrainedRoot, resumeFrom: resumeFrom, memoryLimitGB: settings.stored.trainingMemoryGB)
+        // A new world that starts from another one (only while it has no checkpoints of its own).
+        if let s = d.startFrom, !e.isTrained {
+            guard let other = worlds.entry(s.worldID), let c = s.checkpoint ?? other.playCheckpoint?.name, FileManager.default.fileExists(atPath: other.package.weights(c).path) else {
+                errorMessage = "The world this one starts from is gone or has no checkpoint. Choose another starting point in Worlds › \(e.name) › General."
+                return
+            }
+            req.startWeights = other.package.weights(c)
+        }
+        guard let body = try? JSONEncoder().encode(req) else { errorMessage = "Couldn't prepare the training job."; return }
+        errorMessage = nil
+        logs = []; preparation = nil; live = nil; recentPace = []; stopping = false
+        phase = .preparing; stage = .preparing; message = "Starting"
+        jobWorldID = e.id
+        if shownWorldID != e.id { show(e) }
+        syncActivity()
+        let run = UUID()
+        runID = run
+        Task {
+            // The last job may still be putting its things away.
+            for _ in 0 ..< 600 where engineBusy { try? await Task.sleep(for: .milliseconds(50)) }
+            guard runID == run, isActive else { return }
+            if stopping { return end(.stopped) }
+            submit(body)
+        }
+    }
+
+    private func submit(_ body: Data) {
+        engineBusy = true
+        engine()?.submit(body) { [weak self] err in
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    if let err { self.engineBusy = false; self.end(.failed, err); return }
+                    // Keeps the engine at this app's priority until the job ends; without an open
+                    // request macOS slows it to about half speed after a few minutes. The answer
+                    // comes once the engine is free for the next job.
+                    self.engine()?.holdPriority { [weak self] in
+                        DispatchQueue.main.async { MainActor.assumeIsolated { self?.engineBusy = false } }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Asked to pause, and finishing the step it is on.
+    private(set) var pausing = false
+    /// Preparing the recordings can't be paused (only stopped).
+    var canPause: Bool { isActive && phase != .paused && stage != .preparing }
+    func pause() { guard canPause else { return }; engine()?.control("pause") { _ in }; pausing = true; message = "Pausing after this step…" }
+    func resume() { guard isActive else { return }; pausing = false; engine()?.control("resume") { _ in }; message = "Going on…" }
+    /// Asked to stop: whatever ends the job now isn't a failure.
+    @ObservationIgnored private var stopping = false
+    func stop() { guard isActive else { return }; stopping = true; engine()?.control("stop") { _ in }; message = "Stopping and saving…" }
+
+    /// Stops and waits until the engine has saved (or `timeout` passes). For quitting.
+    func stopAndWait(timeout: Double) async {
+        guard isActive else { return }
+        stop()
+        await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
+            var done = false
+            let finish = { if !done { done = true; c.resume() } }
+            onEnd.append(finish)
+            DispatchQueue.main.asyncAfter(deadline: .now() + timeout) { finish() }
+        }
+    }
+
+    func handle(_ e: TrainingEvent) {
+        // Late words from a job that was already ended here (a lost engine) change nothing.
+        guard jobWorldID != nil, isActive else { return }
+        let shown = jobWorldID == shownWorldID
+        switch e {
+        case .phase(let p, let m):
+            message = m
+            if p == .paused || !p.isActive { pausing = false }
+            if [.preparing, .training, .selfPlay, .picture].contains(p) { stage = p }
+            if p.isActive { phase = p; syncActivity() } else { end(p); message = m }
+        case .preparation(let p): preparation = p
+        case .facts(let f): if let id = jobWorldID { worlds.update(id) { $0.facts = f } }
+        case .progress(let p):
+            live = p
+            if p.secondsPerStep.isFinite, p.secondsPerStep > 0 { recentPace.append(p.secondsPerStep); if recentPace.count > 20 { recentPace.removeFirst() } }
+            if shown { history.add(p) }
+        case .validation(let v): if shown { history.add(v) }
+        case .checkpoint: worlds.refresh()
+        case .preview: previewRevision += 1
+        case .log(let s): logs.append(s); if logs.count > 200 { logs.removeFirst(logs.count - 200) }
+        case .failed(let m): if stopping { end(.stopped) } else { end(.failed, m) }
+        }
+    }
+
+    /// Snapshot-only: shows a run in progress without an engine.
+    func previewForSnapshot(_ e: WorldEntry, phase p: TrainingPhase, stage s: TrainingPhase, preparation prep: PreparationProgress?, logs l: [String]) {
+        show(e)
+        jobWorldID = e.id; phase = p; stage = s; preparation = prep; logs = l; message = ""
+        Task {
+            try? await Task.sleep(for: .milliseconds(500))
+            live = history.last; recentPace = history.secondsPerStep.map { [$0] } ?? []
+        }
+    }
+}
+
+enum GPUMonitor {
+    /// "Device Utilization %" from the GPU's IOAccelerator performance statistics.
+    static func utilization() -> Double? {
+        var iterator: io_iterator_t = 0
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOAccelerator"), &iterator) == KERN_SUCCESS else { return nil }
+        defer { IOObjectRelease(iterator) }
+        var service = IOIteratorNext(iterator)
+        while service != 0 {
+            defer { IOObjectRelease(service); service = IOIteratorNext(iterator) }
+            var props: Unmanaged<CFMutableDictionary>?
+            if IORegistryEntryCreateCFProperties(service, &props, kCFAllocatorDefault, 0) == KERN_SUCCESS,
+               let d = props?.takeRetainedValue() as? [String: Any], let perf = d["PerformanceStatistics"] as? [String: Any],
+               let u = perf["Device Utilization %"] as? Int {
+                return Double(u)
+            }
+        }
+        return nil
+    }
+}

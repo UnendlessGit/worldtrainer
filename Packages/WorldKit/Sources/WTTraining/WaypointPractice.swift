@@ -1,8 +1,277 @@
 import Foundation
 import MLX
+import MLXRandom
 import WTCore
 import WTModel
 
+/// Stage 2: the fast player learns from its own play.
+///
+/// Every step the player continues a drive it is already on (real start, then its own pictures),
+/// with the recorded controls or with ones borrowed from another recording, so it also practises
+/// moves nobody recorded. The teacher and the critic each look at a noised copy of what it drew:
+/// the teacher says which way real pictures lie, the critic which way the player's own lie, and
+/// the player moves along the difference.
 extension WaypointTrainer {
-    func practise(steps: Int) throws { job.emit(.log("player stage pending")) }
+    static let playSchedule = Waypoint.playSchedule(steps: 3)
+    private static let controlGuidance: Float = 1.5
+    private static let criticStepsPerStep = 2, criticWarmUp = 60
+
+    /// A drive in progress.
+    final class Drive {
+        var rows: [[Float]], t0: Int, length: Int, position = 0
+        /// Chunk number, and its keys and values per layer.
+        var memory: [(t: Int, cache: WaypointGraph.Cache)] = []
+        /// What was shown so far, as tokens [1, 1, N, 128].
+        var pictures: [MLXArray] = []
+        init(rows: [[Float]], t0: Int, length: Int) { self.rows = rows; self.t0 = t0; self.length = length }
+    }
+
+    final class Practice {
+        var critic: Parameters, criticAdam: NamedAdam, playerAdam: NamedAdam, average: MovingAverage
+        var merged: Parameters = [:], drive: Drive?
+        var passes: [String: ([MLXArray]) -> [MLXArray]] = [:]
+        let merge: ([MLXArray]) -> [MLXArray], clean: ([MLXArray]) -> [MLXArray], draw: ([MLXArray]) -> [MLXArray]
+        init(critic: Parameters, criticAdam: NamedAdam, playerAdam: NamedAdam, average: MovingAverage, merge: @escaping ([MLXArray]) -> [MLXArray],
+             clean: @escaping ([MLXArray]) -> [MLXArray], draw: @escaping ([MLXArray]) -> [MLXArray]) {
+            self.critic = critic; self.criticAdam = criticAdam; self.playerAdam = playerAdam; self.average = average
+            self.merge = merge; self.clean = clean; self.draw = draw
+        }
+    }
+
+    // MARK: The player, chunk by chunk
+
+    /// The player's weights baked into the base, for drawing fast.
+    private func bake(_ s: Practice) {
+        guard tunes else { s.merged = player.mapValues { $0.asType(.bfloat16) }; eval(Array(s.merged.values)); return }
+        let t = Waypoint.loraTargets
+        let out = s.merge(t.map { base[$0 + ".weight"]! } + t.map { player[$0 + ".A"]! } + t.map { player[$0 + ".B"]! })
+        var w = Dictionary(uniqueKeysWithValues: zip(t.map { $0 + ".weight" }, out))
+        for n in Waypoint.fullyTrained { w[n] = player[n]!.asType(.bfloat16) }
+        eval(Array(w.values))
+        s.merged = w
+    }
+
+    private func pass(_ s: Practice, _ d: Drive, _ x: MLXArray, _ level: Float) -> (MLXArray, WaypointGraph.Cache) {
+        let t = d.t0 + d.position, shape = shape
+        var flat: [MLXArray] = [], has: [Bool] = []
+        for i in 0 ..< shape.layers {
+            let seen = d.memory.filter { shape.isGlobal(i) ? ($0.t % shape.globalDilation == 0 && t - $0.t < shape.globalWindow) : t - $0.t <= shape.localWindow }
+            has.append(!seen.isEmpty)
+            if !seen.isEmpty { flat.append(concatenated(seen.map { $0.cache[i]!.keys }, axis: 2)); flat.append(concatenated(seen.map { $0.cache[i]!.values }, axis: 2)) }
+        }
+        let names = s.merged.keys.sorted()
+        let key = "\(flat.first?.dim(2) ?? 0)-\(has.count > 3 && has[3] ? flat[(has[0 ..< 3].filter { $0 }.count) * 2].dim(2) : 0)"
+        if s.passes[key] == nil {
+            s.passes[key] = compile { [unowned self] (a: [MLXArray]) -> [MLXArray] in
+                let p = Dictionary(uniqueKeysWithValues: zip(names, a[4 ..< 4 + names.count]))
+                var rest = Array(a[(4 + names.count)...])[...], cache: WaypointGraph.Cache = []
+                for h in has { if h { let k = rest.removeFirst(), v = rest.removeFirst(); cache.append((k, v)) } else { cache.append(nil) } }
+                let (v, kept) = graph(p, x: a[0], sigma: a[1], controls: a[2], positions: a[3], masks: nil, cache: cache, returnsCache: true)
+                return [v] + kept.flatMap { [$0!.keys, $0!.values] }
+            }
+        }
+        let out = s.passes[key]!([x, MLXArray(level, dtype: .float32).reshaped(1, 1), MLXArray(d.rows[d.position], [1, 1, ControlVector.width]), MLXArray(Int32(t)).reshaped(1, 1)]
+            + names.map { s.merged[$0]! } + flat)
+        return (out[0], (0 ..< shape.layers).map { (out[1 + 2 * $0], out[2 + 2 * $0]) })
+    }
+
+    private func remember(_ s: Practice, _ d: Drive, _ x: MLXArray) {
+        let (_, kept) = pass(s, d, x, 0)
+        eval(kept.flatMap { [$0!.keys, $0!.values] })
+        d.memory.append((d.t0 + d.position, kept)); d.pictures.append(x)
+        if d.memory.count > shape.globalWindow { d.memory.removeFirst() }
+        d.position += 1
+    }
+
+    private func newDrive(_ s: Practice) -> Drive {
+        let H = history
+        var n = min(H + longestDrive, data.longest); n -= (n - H) % fresh
+        while n > H + fresh, data.clip(n) == nil { n -= fresh }
+        let c = data.clip(n)!
+        var r = rows(c.controls)
+        if data.random() < 0.4, let other = data.clip(n) { r = Array(r[..<H]) + rows(other.controls)[H...] }
+        let d = Drive(rows: r, t0: data.int(0 ..< 512), length: n), z = tokens(c.latents)
+        for j in 0 ..< H { remember(s, d, z[j].reshaped(1, 1, N, shape.patchWidth)) }
+        return d
+    }
+
+    /// Draws the next chunks exactly as Play does. Returns each chunk's input at every noise level.
+    private func play(_ s: Practice, _ d: Drive) -> [[MLXArray]] {
+        let levels = Self.playSchedule
+        return (0 ..< fresh).map { _ in
+            var x = MLXRandom.normal([1, 1, N, shape.patchWidth]), seen: [MLXArray] = []
+            for k in 0 ..< levels.count - 1 { seen.append(x); x = x + (levels[k + 1] - levels[k]) * pass(s, d, x, levels[k]).0.asType(.float32) }
+            remember(s, d, x)
+            return seen
+        }
+    }
+
+    // MARK: Training
+
+    func practise(steps: Int) throws {
+        job.emit(.phase(.selfPlay, ""))
+        // A fine-tuned player starts as the pretrained one, already fast; a from-scratch one starts as its teacher.
+        if player.isEmpty { player = tunes ? Waypoint.makeTunable(base, rank: d.training.rank, seed: 1) : teacherAverage?.values ?? teacher }
+        let frozen = (teacherAverage?.values ?? teacher).mapValues { $0.asType(.bfloat16) }, names = frozen.keys.sorted()
+        eval(Array(frozen.values))
+        let H = history, K = fresh, P = shape.patchWidth, N = N
+        let wide = compile { [unowned self] (a: [MLXArray]) -> [MLXArray] in // what a network thinks the clean picture is
+            let p = Dictionary(uniqueKeysWithValues: zip(names, a[6...]))
+            return [a[0].asType(.float32) - a[1].reshaped(1, H + K, 1, 1) * graph(p, x: a[0], sigma: a[1], controls: a[2], positions: a[3], masks: (a[4], a[5])).0.asType(.float32)]
+        }
+        // a: noisy inputs, level, controls, positions, masks, caches
+        func guess(_ p: Parameters, _ a: ArraySlice<MLXArray>) -> MLXArray {
+            let a = Array(a)
+            let cache: WaypointGraph.Cache = (0 ..< shape.layers).map { (a[6 + 2 * $0], a[7 + 2 * $0]) }
+            return a[0] - a[1] * graph(p, x: a[0], sigma: broadcast(a[1], to: [1, K]), controls: a[2], positions: a[3], masks: (a[4], a[5]), cache: cache).0.asType(.float32)
+        }
+        let playerNames = player.keys.sorted()
+        let draw = compile { (a: [MLXArray]) -> [MLXArray] in [guess(Dictionary(uniqueKeysWithValues: zip(playerNames, a)), a[playerNames.count...])] }
+        let merge = compile { (a: [MLXArray]) -> [MLXArray] in
+            let n = a.count / 3
+            return (0 ..< n).map { (a[$0].asType(.float32) + matmul(a[2 * n + $0], a[n + $0])).asType(.bfloat16) }
+        }
+        let critic = Self.part(restored, "critic.") ?? (teacherAverage?.values ?? teacher)
+        let criticAdam = NamedAdam(critic, beta1: 0, rateShare: share, loss: { [unowned self] p, a in
+            let s = a[1].reshaped(1, H + K, 1, 1), v = graph(p, x: (1 - s) * a[0] + s * a[6], sigma: a[1], controls: a[2], positions: a[3], masks: (a[4], a[5])).0.asType(.float32)
+            let w = (a[1][0] .> 0).asType(.float32)
+            return [sum(mean(square(v - (a[6] - a[0])), axes: [0, 2, 3]) * w) / sum(w)]
+        })
+        let playerAdam = NamedAdam(player, beta1: 0, rateShare: share, loss: { p, a in [0.5 * mean(square(guess(p, a[1...]) - a[0]))] })
+        criticAdam.load(restored, prefix: "critic-adam."); playerAdam.load(restored, prefix: "player-adam.")
+        let s = Practice(critic: critic, criticAdam: criticAdam, playerAdam: playerAdam, average: MovingAverage(player, decay: 0.98), merge: merge, clean: wide, draw: draw)
+        restored = [:]
+        bake(s)
+        // Everything the teacher trained on (its moments) can go now.
+        let teacherMoments = teacherAdam?.state(prefix: "teacher-adam.") ?? [:]
+        teacherAdam = nil
+        Memory.clearCache()
+
+        func noise() -> Float { let u = Float(0.02 + 0.96 * data.random()); return 2 * u / (1 + u) }
+        func clean(_ p: Parameters, _ x: MLXArray, _ rest: [MLXArray]) -> MLXArray { let r = s.clean([x] + rest + names.map { p[$0]! })[0]; eval(r); return r }
+        let warm = criticAdam.step == 0 ? Self.criticWarmUp : 0, first = step
+        var clock = Date(), timed = 0, gaps: [Float] = []
+        for k in (1 - warm) ... steps {
+            job.control.wait()
+            if job.control.isStopped { break }
+            if s.drive == nil || s.drive!.position + K > s.drive!.length || data.random() > 0.5 { s.drive = newDrive(s) }
+            let d = s.drive!, fromStart = d.position == H
+            let seen = play(s, d), end = d.position, from = end - H - K
+            let chunks = (from ..< end).map { $0 + d.t0 }, new = Array(chunks.suffix(K))
+            let pick = data.int(0 ..< Self.playSchedule.count - 1), level = Self.playSchedule[pick]
+            let x = concatenated(seen.map { $0[pick] }, axis: 1)
+            let recent = d.memory.suffix(H + K)
+            let caches = (0 ..< shape.layers).flatMap { i in [concatenated(recent.map { $0.cache[i]!.keys }, axis: 2), concatenated(recent.map { $0.cache[i]!.values }, axis: 2)] }
+            let controls = MLXArray((from ..< end).flatMap { d.rows[$0] }, [1, H + K, ControlVector.width]), mine = controls[0..., H...]
+            let sees = graph.masks(queries: new, kept: chunks, selfOnly: true), m = masks(chunks), at = MLXArray(chunks.map(Int32.init), [1, H + K])
+            let inputs = [x, MLXArray(level), mine, MLXArray(new.map(Int32.init), [1, K]), sees.local, sees.global] + caches
+            let drawn = s.draw(playerNames.map { player[$0]! } + inputs)[0]
+            eval(drawn)
+            let whole = concatenated([concatenated(Array(d.pictures[from ..< from + H]), axis: 1).asType(.float32), drawn], axis: 1)
+            // Near a real start the history is real. Later it is the player's own, so it gets judged too.
+            let known = fromStart ? H : 0
+            func levels(_ f: () -> Float) -> MLXArray { MLXArray((0 ..< H + K).map { $0 < known ? 0 : f() }, [1, H + K]) }
+
+            if k > 0 {
+                let n = noise(), sig = levels { n }, w = sig.reshaped(1, H + K, 1, 1), noisy = (1 - w) * whole + w * MLXRandom.normal(whole.shape)
+                let own = clean(s.critic, noisy, [sig, controls, at, m.local, m.global])
+                var real = clean(frozen, noisy, [sig, controls, at, m.local, m.global])
+                real = real + (Self.controlGuidance - 1) * (real - clean(frozen, noisy, [sig, controls * 0, at, m.local, m.global]))
+                let a = own[0..., H...], b = real[0..., H...]
+                let size = maximum(mean(abs(drawn - b), axes: [2, 3], keepDims: true), MLXArray(Float(0.02)))
+                let target = drawn - (a - b) / size
+                let rate = 3e-5 * d0Rate * min(1, Double(k) / 20)
+                let (p, out) = playerAdam.update(player, rate: Float(rate), inputs: [target] + inputs)
+                player = p; s.average.add(p)
+                let gap = mean(abs(a - b))
+                eval(out + [gap] + Array(p.values) + playerAdam.arrays + Array(s.average.values.values))
+                gaps.append(gap.item(Float.self))
+                bake(s)
+            }
+            for _ in 0 ..< Self.criticStepsPerStep {
+                let n = noise(), same = data.random() < 0.6, sig = levels { same ? n : noise() }
+                let (p, out) = criticAdam.update(s.critic, rate: Float(1e-4 * min(1, Double(criticAdam.step + 1) / 20)), inputs: [whole, sig, controls, at, m.local, m.global, MLXRandom.normal(whole.shape)])
+                s.critic = p
+                eval(out + Array(p.values) + criticAdam.arrays)
+            }
+            if k <= 0 { if k == 0 || k % 10 == 0 { job.emit(.phase(.selfPlay, "Getting ready")) }; continue }
+            step = first + k; chunksSeen += Double(K); timed += 1
+            if k == 3 { clock = Date(); timed = 0 }
+            if k % 10 == 0 { Memory.clearCache() }
+            if k % 5 == 0 {
+                if timed > 0 { secondsPerStep = Date().timeIntervalSince(clock) / Double(timed) }
+                if timed >= 50 { clock = Date(); timed = 0 }
+                losses = Array(gaps.suffix(50))
+                progress(rate: 3e-5 * d0Rate)
+            }
+            if k % max(25, self.d.training.validateEvery * 2 / 5) == 0 || k == steps {
+                job.emit(.phase(.validating, ""))
+                let weights = playable(s.average.values), metrics = longCheck(weights)
+                job.emit(.validation(metrics))
+                try preview(weights, schedule: Self.playSchedule, seconds: 12)
+                try savePlayer(s, metrics, teacherMoments)
+                job.emit(.phase(.selfPlay, ""))
+                clock = Date(); timed = 0
+            }
+        }
+        if job.control.isStopped, step > first { try savePlayer(s, nil, teacherMoments) }
+    }
+
+    private var d0Rate: Double { d.training.learningRate / 1e-4 }
+
+    private func savePlayer(_ s: Practice, _ m: WorldMetrics?, _ teacherMoments: Parameters) throws {
+        let trained = player
+        player = s.average.values
+        defer { player = trained }
+        var extra = Dictionary(uniqueKeysWithValues: s.critic.map { ("critic." + $0.key, $0.value.asType(.bfloat16)) })
+        extra.merge(s.criticAdam.state(prefix: "critic-adam.")) { $1 }; extra.merge(s.playerAdam.state(prefix: "player-adam.")) { $1 }
+        extra.merge(teacherMoments) { $1 }
+        try save("step-\(step)", score: m?.heldOut, extra: extra)
+        guard let m else { return }
+        let best = job.package.checkpoints().first { $0.isBest && $0.playable != false }
+        if best?.heldOut == nil || m.heldOut < best!.heldOut! { try save(WorldPackage.best, score: m.heldOut, extra: extra) }
+    }
+
+    /// Plays held-out recordings' controls for ten seconds from a real start and compares with what really happened.
+    func longCheck(_ weights: Parameters) -> WorldMetrics {
+        let s = held ?? data!, gen = min(Int(10 / span), s.longest - T)
+        guard gen >= 8 else { return WorldMetrics(step: step, heldOut: 1, controlUse: 1, longPlay: [], liveliness: nil) }
+        var errors = [Double](repeating: 0, count: gen), n = 0.0, lively = 0.0, different = 0.0, spread = 0.0
+        for c in longClips(s, T + gen) {
+            let z = c.z, r = rows(c.controls)
+            MLXRandom.seed(UInt64(n) + 100)
+            let x = rollout(weights, context: z[0 ..< T], controls: r, count: gen, schedule: Self.playSchedule), y = z[T...]
+            let e = mean(square(x - y), axes: [1, 2, 3]).asArray(Float.self)
+            for (j, v) in e.enumerated() { errors[j] += Double(v) }
+            let a = decode(x), b = decode(y)
+            func detail(_ f: MLXArray) -> Double { Double((mean(abs(f[0..., 1...] - f[0..., ..<(-1)])) + mean(abs(f[0..., 0..., 1...] - f[0..., 0..., ..<(-1)]))).item(Float.self)) }
+            let q = gen * shape.framesPerChunk * 3 / 4
+            lively += detail(a[q...].asType(.float32)) / max(1e-6, detail(b[q...].asType(.float32)))
+            spread += Double(MLX.variance(y).item(Float.self))
+            // the same start, steering the other way
+            var w = r
+            for j in T ..< w.count { w[j].swapAt(2 + 65, 2 + 68); w[j].swapAt(2 + 37, 2 + 39); w[j][0] = -w[j][0] }
+            MLXRandom.seed(UInt64(n) + 100)
+            let short = min(Int(3 / span), gen), o = rollout(weights, context: z[0 ..< T], controls: w, count: short, schedule: Self.playSchedule)
+            different += Double(mean(square(o - y[0 ..< short])).item(Float.self)) / max(1e-6, Double(e[0 ..< short].reduce(0, +)) / Double(short))
+            n += 1
+        }
+        n = max(1, n)
+        // 1 = no more alike than two random moments of the game
+        let scale = 1 / max(1e-6, 2 * spread), curve = errors.map { $0 * scale }
+        let points = [0.25, 1, 3, 6, 10].map { max(1, Int(($0 / span).rounded())) }.filter { $0 <= gen }.map { HorizonError(seconds: Double($0) * span, error: curve[$0 - 1]) }
+        let l = lively / n, score = curve.reduce(0, +) / Double(gen) * (1 + abs(log(max(l, 0.05))))
+        return WorldMetrics(step: step, heldOut: score, controlUse: different / n, longPlay: points, liveliness: l)
+    }
+
+    private func longClips(_ s: ClipSampler, _ want: Int) -> [(z: MLXArray, controls: [[Float]])] {
+        // Always the same moments: eventful ones from different recordings.
+        var out: [(MLXArray, [[Float]])] = []
+        let long = s.files.enumerated().filter { $0.element.chunks >= want }.sorted { $0.element.chunks > $1.element.chunks }
+        for (f, file) in long.prefix(24) where out.count < 5 {
+            let a = (file.chunks - want) / 2
+            if !s.isLeftOut(file: f, a ..< a + want) { out.append((file.latents(a ..< a + want).asType(.float32).reshaped([want] + shape.latentShape), file.controls(a ..< a + want))) }
+        }
+        return out
+    }
 }

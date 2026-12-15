@@ -52,11 +52,12 @@ public enum ControlMap {
 
 /// Turns a recording's input events into one ``ControlVector`` per chunk of frames.
 public enum ControlTimeline {
-    /// Chunk `j` shows frames `j·n ..< (j+1)·n` at `fps`, the first one at `start` seconds. Its
-    /// controls are the inputs since the previous chunk's last frame, up to its own last frame:
-    /// exactly the inputs whose effect those frames show.
-    public static func build(events: [InputEventRecord], start: Double, fps: Double, framesPerChunk n: Int, chunks: Int) -> [ControlVector] {
-        let span = Double(n) / fps
+    /// Chunk `j` is made from frames `j·n ..< (j+1)·n` at `fps`, the first one at `start` seconds,
+    /// and shows frames `lag` earlier (the video codec's output runs 3 frames behind its input).
+    /// Its controls are the inputs since the last frame the previous chunk shows, up to the last
+    /// one it shows itself: exactly the inputs whose effect you see in it.
+    public static func build(events: [InputEventRecord], start firstFrame: Double, fps: Double, framesPerChunk n: Int, chunks: Int, lag: Int) -> [ControlVector] {
+        let span = Double(n) / fps, start = firstFrame - Double(lag) / fps
         var out: [ControlVector] = []
         out.reserveCapacity(chunks)
         var held: [Int: Double] = [:] // button → time it went down

@@ -4,9 +4,13 @@ import WTRuntime
 
 enum PlayTest {
     /// Makes an empty world (the pretrained model as it comes) for tests.
-    static func make(_ folder: String, name: String) throws {
-        var d = WorldDefinition(name: name, engine: .waypoint)
-        d.folders = ["Car Driving with map"]
+    static func make(_ folder: String, name: String, options o: (String) -> String?) throws {
+        var d = WorldDefinition(name: name, engine: WorldEngine(rawValue: o("engine") ?? "waypoint")!)
+        d.folders = (o("folders") ?? "Car Driving with map").split(separator: ",").map(String.init)
+        if let v = o("steps").flatMap(Int.init) { d.training.steps = v }
+        if let v = o("selfplay").flatMap(Double.init) { d.training.selfPlayShare = v }
+        if let v = o("validate").flatMap(Int.init) { d.training.validateEvery = v; d.training.previewEvery = v }
+        if let v = o("size")?.split(separator: "x").compactMap({ Int($0) }), v.count == 3 { d.scratch = ScratchArchitecture(dim: v[0], layers: v[1], heads: v[0] / 64, context: v[2]) }
         let u = URL(fileURLWithPath: folder).appendingPathComponent(name).appendingPathExtension(WorldPackage.fileExtension)
         try WorldPackage(url: u).write(d)
         print(u.path)

@@ -56,32 +56,34 @@ public final class LatentFile: @unchecked Sendable {
 /// Makes and finds prepared recordings. Each is kept once per picture setting and shared by every
 /// world that uses the same settings.
 public struct LatentStore {
-    public let root: URL, picture: PictureSettings
+    public let root: URL, picture: PictureSettings, framesPerChunk: Int
     public static let width = 512, height = 256
     /// Each recording is prepared twice, half a chunk apart, so the world sees more in-between moments.
-    public static let phases = [0.0, 2.5]
+    public static let allPhases = [0.0, 2.5]
+    /// Single frames gain nothing from a second, shifted copy.
+    public var phases: [Double] { framesPerChunk == 1 ? [0] : Self.allPhases }
 
-    public init(cacheRoot: URL, picture: PictureSettings) throws {
-        self.picture = picture
-        root = cacheRoot.appendingPathComponent("latents/taehv15-\(Self.width)x\(Self.height)-\(picture.cacheKey)", isDirectory: true)
+    public init(cacheRoot: URL, picture: PictureSettings, framesPerChunk: Int = 4) throws {
+        self.picture = picture; self.framesPerChunk = framesPerChunk
+        root = cacheRoot.appendingPathComponent("latents/taehv15b-\(Self.width)x\(Self.height)-\(picture.cacheKey)\(framesPerChunk == 4 ? "" : "-f\(framesPerChunk)")", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
     }
     public func url(_ id: UUID, phase: Int) -> URL { root.appendingPathComponent("\(id.uuidString)-\(phase).wtl") }
 
     /// Decodes videos on a few threads and encodes on the GPU. Skips what is already there.
-    public func prepare(_ recordings: [URL], codec: TinyCodec, phases: Int = 2, cancelled: () -> Bool, progress: (PreparationProgress) -> Void, problem: (String) -> Void) throws {
+    public func prepare(_ recordings: [URL], codec: TinyCodec, cancelled: () -> Bool, progress: (PreparationProgress) -> Void, problem: (String) -> Void) throws {
         struct Job { var url: URL; var id: UUID; var phase: Int }
         struct Loaded { var view: RecordingView; var start: Double; var pixels: [UInt8]; var chunks: Int }
         var jobs: [Job] = []
         for r in recordings {
             guard let m = try? RecordingIO.readMeta(r) else { problem("“\(r.deletingPathExtension().lastPathComponent)” can't be read and was skipped."); continue }
-            for p in 0 ..< phases where !FileManager.default.fileExists(atPath: url(m.id, phase: p).path) { jobs.append(Job(url: r, id: m.id, phase: p)) }
+            for p in phases.indices where !FileManager.default.fileExists(atPath: url(m.id, phase: p).path) { jobs.append(Job(url: r, id: m.id, phase: p)) }
         }
-        let total = recordings.count * phases, before = total - jobs.count
-        let w = Self.width, h = Self.height, n = WorldShape.waypoint.framesPerChunk, frame = w * h * 3
-        let picture = picture
+        let total = recordings.count * phases.count, before = total - jobs.count
+        let w = Self.width, h = Self.height, n = framesPerChunk, least = 32 / framesPerChunk, frame = w * h * 3
+        let picture = picture, phases = phases
         func load(_ j: Job) throws -> Loaded {
-            let v = try RecordingView(j.url, picture: picture), start = v.first + Self.phases[j.phase] / picture.fps
+            let v = try RecordingView(j.url, picture: picture), start = v.first + phases[j.phase] / picture.fps
             let chunks = v.chunks(from: start, framesPerChunk: n)
             var px = [UInt8](); px.reserveCapacity(chunks * n * frame)
             if chunks > 0 { try v.frames(from: start, width: w, height: h) { i, b in px.append(contentsOf: b); return i + 1 < chunks * n } }
@@ -109,13 +111,13 @@ public struct LatentStore {
             let name = j.url.deletingPathExtension().lastPathComponent
             switch box.value! {
             case .failure(let e): problem("“\(name)” was skipped: \((e as? LocalizedError)?.errorDescription ?? "\(e)")")
-            case .success(let l) where l.chunks < 8: if j.phase == 0 { problem("“\(name)” is shorter than \(Int((8 * Double(n) / picture.fps).rounded())) seconds and was skipped.") }
+            case .success(let l) where l.chunks < least: if j.phase == 0 { problem("“\(name)” is shorter than \(Int((32 / picture.fps).rounded())) seconds and was skipped.") }
             case .success(let l):
                 var parts: [MLXArray] = []
                 let all = l.pixels.withUnsafeBufferPointer { MLXArray($0, [l.chunks * n, h, w, 3]) }
                 codec.primeEncoder(all[0].asType(.float32) / 255)
-                for a in stride(from: 0, to: l.chunks * n, by: 64) {
-                    let z = codec.encode(all[a ..< min(a + 64, l.chunks * n)].asType(.float32) / 255)
+                for a in stride(from: 0, to: l.chunks * n, by: 16 * n) {
+                    let z = codec.encode(all[a ..< min(a + 16 * n, l.chunks * n)].asType(.float32) / 255, framesPerChunk: n)
                     eval(z); parts.append(z)
                 }
                 let z = concatenated(parts, axis: 0).reshaped(l.chunks, -1).asType(.float16)

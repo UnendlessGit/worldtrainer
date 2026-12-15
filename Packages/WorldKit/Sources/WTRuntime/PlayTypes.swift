@@ -85,6 +85,15 @@ public final class PlayInput: @unchecked Sendable {
     /// Buttons down right now (virtual-key codes), for the on-screen keys.
     public var heldButtons: Set<Int> { lock.withLock { Set(held.keys) } }
 
+    /// Everything down right now, as events at time 0 (for a recording that starts mid-press).
+    var heldEvents: [InputEventRecord] {
+        heldButtons.sorted().compactMap { b in
+            if let n = ControlMap.mouseButton.first(where: { $0.value == b })?.key { return InputEventRecord(timeNs: 0, kind: .buttonDown, code: n) }
+            guard let k = ControlMap.keyID[b].flatMap({ KeyCatalog.info($0) }) else { return nil }
+            return k.category == .modifier ? InputEventRecord(timeNs: 0, kind: .flagsChanged, flags: 2, code: k.keyCode) : InputEventRecord(timeNs: 0, kind: .keyDown, code: k.keyCode)
+        }
+    }
+
     /// Controls for the next chunk. A button that is down counts as held for all of it, so the world
     /// answers right away; one tapped since the last read counts for as long as it was held.
     func read(spanSeconds: Double, sensitivity: Double) -> ControlVector {
