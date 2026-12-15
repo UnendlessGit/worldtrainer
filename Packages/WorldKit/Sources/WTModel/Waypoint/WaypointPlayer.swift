@@ -7,7 +7,7 @@ import MLXRandom
 /// Runs a Waypoint world one chunk at a time. Memory is a key/value cache per layer: the last 16
 /// chunks for most layers, every 8th of the last 128 for the long-memory ones.
 public final class WaypointPlayer {
-    private let w: [String: MLXArray]
+    private var w: [String: MLXArray]
     private let dtype: DType
     private let rope = WaypointRope()
     /// Per noise level: each layer's shift/scale/gate rows, and the output norm's.
@@ -32,8 +32,10 @@ public final class WaypointPlayer {
     /// `weights`: base weights with the fine-tune already merged (``Waypoint/merge(_:tuned:dtype:)``).
     public init(weights: [String: MLXArray], schedule: [Float] = Waypoint.schedule, dtype: DType = .bfloat16) {
         w = weights; self.dtype = dtype
-        for s in Set(schedule + [0]) { levels[s] = makeLevel(s) }
-        eval(w.values.map { $0 })
+        for s in Set(schedule + Waypoint.playSchedules.flatMap { $0 } + [0]) { levels[s] = makeLevel(s) }
+        // A third of the model only turns noise levels into numbers; those are worked out now, so let it go.
+        w = w.filter { !$0.key.contains("_cond_head.") && !$0.key.hasPrefix("denoise_step_emb") }
+        eval(Array(w.values))
     }
 
     private func makeLevel(_ s: Float) -> Level {
@@ -87,10 +89,10 @@ public final class WaypointPlayer {
     }
 
     private func run(_ x: MLXArray, _ sigma: Float, _ ctrl: MLXArray, _ tables: (MLXArray, MLXArray), _ ctx: [(MLXArray, MLXArray)]) -> [MLXArray] {
-        if levels[sigma] == nil { levels[sigma] = makeLevel(sigma) }
-        let l = levels[sigma]!
+        guard let l = levels[sigma] else { fatalError("No level for noise \(sigma)") }
         var a = [x, ctrl, tables.0, tables.1] + l.rows + l.out
         for (k, v) in ctx { a.append(k); a.append(v) }
+        // (the first chunk of a rebuilt memory is always one the long-memory layers keep)
         let key = ctx.isEmpty ? "0" : "\(ctx[0].0.dim(2))-\(ctx[3].0.dim(2))"
         if passes[key] == nil {
             let cached = !ctx.isEmpty
@@ -101,15 +103,27 @@ public final class WaypointPlayer {
 
     /// What each layer attends to besides the chunk being drawn.
     private func context() -> [(MLXArray, MLXArray)] {
-        guard memory.position > 0, !memory.local.isEmpty else { return [] }
+        guard !memory.local.isEmpty, !memory.global.isEmpty else { return [] }
         let t = memory.position, N = Waypoint.tokens
-        // A long-memory slot about to be replaced is hidden while its replacement is drawn.
-        let hide = t % Waypoint.globalDilation == 0 && (memory.global.first.map { $0 <= t - Waypoint.globalWindow } ?? false)
+        // Chunks that fell out of reach: usually none, or a long-memory one about to be replaced.
+        let old = memory.local.prefix { t - $0 > Waypoint.localWindow }.count, oldGlobal = memory.global.prefix { t - $0 >= Waypoint.globalWindow }.count
         return (0 ..< Waypoint.layers).map { i in
-            var k = memory.keys[i]!, v = memory.values[i]!
-            if hide, Waypoint.isGlobal(i) { k = k[0..., 0..., N...]; v = v[0..., 0..., N...] }
-            return (k, v)
+            let skip = (Waypoint.isGlobal(i) ? oldGlobal : old) * N
+            return skip == 0 ? (memory.keys[i]!, memory.values[i]!) : (memory.keys[i]![0..., 0..., skip...], memory.values[i]![0..., 0..., skip...])
         }
+    }
+
+    /// Rebuilds the memory from a session's earlier chunks, ending just before `position`: the far
+    /// ones the long-memory layers keep, then everything recent. Used to rewind and to load moments.
+    public func rebuild(latents: [Int: MLXArray], controls: [Int: [Float]], position: Int) {
+        memory = Memory()
+        let recent = position - Waypoint.localWindow
+        for t in max(0, position - Waypoint.globalWindow) ..< max(0, position) where t >= recent || t % Waypoint.globalDilation == 0 {
+            guard let z = latents[t], let c = controls[t] else { continue }
+            memory.position = t
+            observe(z, control: c)
+        }
+        memory.position = position
     }
 
     private func remember(_ out: [MLXArray]) {

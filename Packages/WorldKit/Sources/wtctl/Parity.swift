@@ -35,7 +35,7 @@ enum Bench {
         let c = Waypoint.controlRow([Float](repeating: 0, count: 259), mouseScale: 1)
         for _ in 0 ..< 17 { player.observe(MLXArray.zeros(Waypoint.latentShape), control: c) }
         for steps in [4, 3, 2] {
-            let s: [Float] = steps == 4 ? Waypoint.schedule : steps == 3 ? [1, 0.9, 0.6, 0] : [1, 0.75, 0]
+            let s: [Float] = Waypoint.playSchedule(steps: steps)
             eval(player.next(control: c, schedule: s)); player.settle()
             let t = Date()
             for _ in 0 ..< 10 { let z = player.next(control: c, schedule: s); eval(codec.decode(z.expandedDimensions(axis: 0))); player.settle() }

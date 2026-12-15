@@ -22,6 +22,10 @@ public enum Waypoint {
     /// Noise levels the pretrained model draws through (1 = pure noise, 0 = clean).
     public static let schedule: [Float] = [1.0, 0.9, 0.75, 0.3, 0.0]
 
+    /// Noise levels Play draws through, by number of steps.
+    public static let playSchedules: [[Float]] = [[1, 0.9, 0.75, 0.3, 0], [1, 0.75, 0.3, 0], [1, 0.75, 0]]
+    public static func playSchedule(steps: Int) -> [Float] { playSchedules.first { $0.count == steps + 1 } ?? playSchedules[0] }
+
     public static let latentShape = [latentChannels, gridHeight * patch, gridWidth * patch]
 
     static func block(_ i: Int, _ name: String) -> String { "transformer.blocks.\(i).\(name)" }

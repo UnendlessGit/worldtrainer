@@ -38,10 +38,13 @@ public final class FrameExtractor {
         let out = AVAssetReaderTrackOutput(track: track, outputSettings: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA])
         out.alwaysCopiesSampleData = false
         reader.add(out)
+        // Frames carry their own times; the first frame's recording time ties them to the input events.
+        let origin = times.first ?? 0, videoStart = Self.firstFrameTime(asset, track)
+        if start - origin > 4 { reader.timeRange = CMTimeRange(start: CMTime(seconds: videoStart + start - origin - 0.3, preferredTimescale: 60000), duration: .positiveInfinity) }
         guard reader.startReading() else { throw MediaError.decode(reader.error?.localizedDescription ?? name) }
         var rgb = [UInt8](repeating: 0, count: width * height * 3)
         var bgra = [UInt8](repeating: 0, count: width * height * 4)
-        var tick = 0, n = 0
+        var tick = 0, last = 0.0
         var pending: CVPixelBuffer?
         func emit(until t: Double) throws -> Bool {
             // every tick before `t` shows the pending frame
@@ -56,15 +59,26 @@ public final class FrameExtractor {
         }
         while let sb = out.copyNextSampleBuffer() {
             guard let pb = sb.imageBuffer else { continue }
-            let t = n < times.count ? times[n] : sb.presentationTimeStamp.seconds
+            let t = origin + sb.presentationTimeStamp.seconds - videoStart
+            last = t
             if pending == nil { while start + Double(tick) / fps < t - 1e-6 { tick += 1 } } // before the first frame
             if try !emit(until: t) { reader.cancelReading(); return }
             pending = pb
-            n += 1
         }
         if reader.status == .failed { throw MediaError.decode(reader.error?.localizedDescription ?? name) }
         // the last frame stays up for one tick
-        if pending != nil { _ = try emit(until: (n - 1 < times.count && n > 0 ? times[n - 1] : start + Double(tick) / fps) + 0.5 / fps) }
+        if pending != nil { _ = try emit(until: last + 0.5 / fps) }
+    }
+
+    /// Presentation time of the first picture in the file (parts split from a longer recording don't start at 0).
+    private static func firstFrameTime(_ asset: AVAsset, _ track: AVAssetTrack) -> Double {
+        guard let r = try? AVAssetReader(asset: asset) else { return 0 }
+        let o = AVAssetReaderTrackOutput(track: track, outputSettings: nil)
+        r.add(o)
+        guard r.startReading() else { return 0 }
+        defer { r.cancelReading() }
+        while let sb = o.copyNextSampleBuffer() { if sb.numSamples > 0 { return sb.presentationTimeStamp.seconds } }
+        return 0
     }
 
     private func scale(_ pb: CVPixelBuffer, _ c: PictureCrop, _ bgra: inout [UInt8], _ rgb: inout [UInt8]) {
