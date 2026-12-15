@@ -1,0 +1,19 @@
+build/
+DerivedData/
+*.xcresult
+xcuserdata/
+*.xcuserstate
+.swiftpm/
+Packages/WorldKit/.build/
+# Recordings, weights, worlds and caches never go to git
+*.safetensors
+*.npy
+*.atrec/
+*.wtworld/
+/data/
+/scratch/
+.venv/
+__pycache__/
+.DS_Store
+*.profraw
+docs/*.png
