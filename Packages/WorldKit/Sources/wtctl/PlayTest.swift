@@ -16,7 +16,7 @@ enum PlayTest {
     static func run(world: String, recording: String, at: Double, seconds: Double, keys: [String], record: PlayRecordingKind?, out: String, steps: Int, pretrained: URL) async throws {
         var o = PlayOptions()
         o.quality = steps == 2 ? .fast : steps == 3 ? .balanced : .full
-        o.seed = 1
+        o.seed = 1; o.smoothMotion = CommandLine.arguments.contains("--smooth")
         let s = PlaySession(.init(world: URL(fileURLWithPath: world), start: .recording(URL(fileURLWithPath: recording), seconds: at), options: o, pretrainedRoot: pretrained))
         var frames: [Double] = [], stats = PlayStats(), phase = PlayPhase.idle
         let lock = NSLock()

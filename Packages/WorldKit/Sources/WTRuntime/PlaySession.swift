@@ -47,7 +47,7 @@ public final class PlaySession: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         guard !started else { return }
         started = true
-        shower.show = { [weak self] pb in self?.show(pb) }
+        shower.show = { [weak self] in self?.show($0, real: $1) }
         let t = Thread { [self] in run() }
         t.name = "WorldTrainer world"; t.qualityOfService = .userInteractive; t.stackSize = 16 << 20
         t.start()
@@ -93,9 +93,9 @@ public final class PlaySession: @unchecked Sendable {
 
     private func set(_ p: PlayPhase) { guard p != phase else { return }; phase = p; DispatchQueue.main.async { [weak self] in self?.onPhase?(p) } }
 
-    private func show(_ pb: CVPixelBuffer) {
+    private func show(_ pb: CVPixelBuffer, real: Bool) {
         let r: SessionRecorder? = lock.withLock { lastFrame = pb; return recorder }
-        r?.add(pb)
+        if real { r?.add(pb) } // recordings keep the world's own pictures only
         onFrame?(pb)
     }
 
@@ -122,6 +122,7 @@ public final class PlaySession: @unchecked Sendable {
         lock.withLock { fps = d.picture.fps; worldName = d.name; frameSize = (painter?.width ?? 0, painter?.height ?? 0) }
         let n = drawer.framesPerChunk, period = Double(n) / d.picture.fps
         let origin = drawer.position
+        var smooth: SmoothMotion?
         var upscales = opts.upscales, nextShow = 0.0, drawTime = period * 0.9, stats = PlayStats(), lastStats = 0.0, rate = 0.0
         func now() -> Double { Double(HostClock.now()) / 1e9 }
         set(.playing)
@@ -130,7 +131,7 @@ public final class PlaySession: @unchecked Sendable {
             let (o, isPaused, isStopped, todo): (PlayOptions, Bool, Bool, [Command]) = lock.withLock { let c = commands; commands = []; return (options, paused, stopped, c) }
             if isStopped { for c in todo { if case .save(_, let k) = c { k.resume(throwing: CancellationError()) } }; break }
             for c in todo {
-                shower.clear()
+                shower.clear(); smooth?.reset()
                 switch c {
                 case .restart: try begin(drawer, package, d)
                 case .rewind(let s): drawer.rewind(to: max(origin, drawer.position - Int((s / period).rounded(.up))))
@@ -153,9 +154,18 @@ public final class PlaySession: @unchecked Sendable {
             let px = drawer.draw(control, steps: o.quality.steps)
             let bytes = px.asData(access: .copy).data
             let stride = drawer.width * drawer.height * 4
-            let pictures = (0 ..< n).compactMap { i in bytes.withUnsafeBytes { painter?.paint($0.baseAddress! + i * stride) } }
+            if o.smoothMotion, smooth == nil { smooth = SmoothMotion(width: drawer.width, height: drawer.height) } else if !o.smoothMotion { smooth = nil }
+            // each picture, and when smoothing the one halfway to it from the picture before
+            var pictures: [(CVPixelBuffer, Double, Bool)] = []
+            bytes.withUnsafeBytes { b in
+                for i in 0 ..< n {
+                    let p = b.baseAddress! + i * stride
+                    if smooth != nil, let m = smooth?.between(p), let a = m.withUnsafeBytes({ painter?.paint($0.baseAddress!) }) { pictures.append((a, Double(i), false)) }
+                    if let a = painter?.paint(p) { pictures.append((a, Double(i) + (smooth == nil ? 0 : 0.5), true)) }
+                }
+            }
             let ready = now(), at = max(ready, nextShow)
-            for (i, p) in pictures.enumerated() { shower.add(p, at: at + Double(i) * period / Double(n)) }
+            for (p, i, real) in pictures { shower.add(p, at: at + i * period / Double(n), real: real) }
             drawer.settle()
             let late = nextShow > 0 && ready > nextShow
             nextShow = at + period
@@ -206,15 +216,15 @@ public final class PlaySession: @unchecked Sendable {
 
 /// Puts pictures on screen at their exact times.
 private final class Shower: @unchecked Sendable {
-    var show: ((CVPixelBuffer) -> Void)?
+    var show: ((CVPixelBuffer, Bool) -> Void)?
     private let cond = NSCondition()
-    private var queue: [(CVPixelBuffer, Double)] = []
+    private var queue: [(CVPixelBuffer, Double, Bool)] = []
     private var done = false
     private var thread: Thread?
 
-    func add(_ p: CVPixelBuffer, at t: Double) {
+    func add(_ p: CVPixelBuffer, at t: Double, real: Bool) {
         cond.lock()
-        queue.append((p, t))
+        queue.append((p, t, real))
         if thread == nil {
             let th = Thread { [self] in loop() }
             th.name = "WorldTrainer pictures"; th.qualityOfService = .userInteractive
@@ -230,14 +240,14 @@ private final class Shower: @unchecked Sendable {
             cond.lock()
             while queue.isEmpty, !done { cond.wait() }
             if done { cond.unlock(); return }
-            let (_, t) = queue[0]
+            let t = queue[0].1
             cond.unlock()
             let wait = t - Double(HostClock.now()) / 1e9
             if wait > 0.0005 { HostClock.sleep(untilNanoseconds: HostClock.now() + UInt64(wait * 1e9)) }
             cond.lock()
             let next = !queue.isEmpty && queue[0].1 == t ? queue.removeFirst() : nil
             cond.unlock()
-            if let next { show?(next.0) }
+            if let next { show?(next.0, next.2) }
         }
     }
 }

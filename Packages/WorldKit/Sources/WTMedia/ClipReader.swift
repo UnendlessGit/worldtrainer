@@ -18,7 +18,7 @@ public struct RecordingView {
         meta = try RecordingIO.readMeta(url)
         annotations = RecordingIO.readAnnotations(url)
         let frames = BinaryRecords.decodeFrames(try Data(contentsOf: url.appendingPathComponent(RecordingPackage.frames)))
-        events = BinaryRecords.decodeEvents((try? Data(contentsOf: url.appendingPathComponent(RecordingPackage.events))) ?? Data())
+        events = (try? RecordingIO.readTrainingEvents(url, meta: meta)) ?? []
         guard let a = frames.first, let b = frames.last, b.timeNs > a.timeNs else { throw MediaError.noVideo(meta.name) }
         first = Double(a.timeNs) / 1e9; last = Double(b.timeNs) / 1e9
         crop = picture.crop(for: url)

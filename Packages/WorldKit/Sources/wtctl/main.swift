@@ -16,6 +16,18 @@ do {
     switch args.first {
     case "parity": try Parity.run(option("ref") ?? "", weights: option("weights") ?? "", vae: option("vae") ?? "")
     case "bench": try Bench.play(weights: option("weights") ?? "", vae: option("vae") ?? "")
+    case "graph-parity": try GraphParity.run(option("ref") ?? "", weights: option("weights") ?? "")
+    case "prep": try GraphParity.prepare(library: option("library") ?? "", cache: option("cache") ?? "", vae: option("vae") ?? "", limit: Int(option("limit") ?? "10")!)
+    case "smooth":
+        var ps = PictureSettings(); ps.fps = 30
+        let v = try RecordingView(URL(fileURLWithPath: option("recording") ?? ""), picture: ps)
+        var f: [[UInt8]] = []
+        try v.frames(from: v.first + Double(option("at") ?? "10")!, width: 512, height: 256) { i, p in
+            var b = [UInt8](repeating: 255, count: 512 * 256 * 4)
+            for k in 0 ..< 512 * 256 { b[k * 4] = p[k * 3 + 2]; b[k * 4 + 1] = p[k * 3 + 1]; b[k * 4 + 2] = p[k * 3] }
+            f.append(b); return i < 60
+        }
+        SmoothMotionCheck.run(frames: f, width: 512, height: 256)
     case "make-world": try PlayTest.make(option("folder") ?? ".", name: option("name") ?? "Test")
     case "play":
         try await PlayTest.run(world: option("world") ?? "", recording: option("recording") ?? "", at: Double(option("at") ?? "10")!, seconds: Double(option("seconds") ?? "10")!,
