@@ -116,7 +116,7 @@ struct TrainingView: View {
     /// Steps a run would take now (before one starts).
     private func plannedSteps(_ e: WorldEntry) -> Int {
         let d = e.definition
-        return d.training.steps > 0 ? d.training.steps : WorldTraining.automaticSteps(seconds: tc.data(for: d).seconds, clipSeconds: d.clipSeconds)
+        return d.training.steps > 0 ? d.training.steps : WorldTraining.automaticSteps(seconds: tc.data(for: d).seconds, clipSeconds: d.clipSeconds, engine: d.engine)
     }
 
     private func stats(_ entry: WorldEntry) -> some View {

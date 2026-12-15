@@ -47,8 +47,8 @@ public struct WorldTraining: Codable, Hashable, Sendable {
     public var rank = 64
     /// Share of clips that reach far back in time, which teaches the world to remember places.
     public var longMemoryShare = 0.3
-    /// Share of training spent learning from the world's own pictures, which keeps long play stable.
-    public var selfPlayShare = 0.3
+    /// Share of training time spent learning from the world's own pictures, which keeps long play sharp and stable.
+    public var selfPlayShare = 0.5
     /// Share of clips whose controls are hidden.
     public var controlDropout = 0.05
     /// Share of recordings held out to measure the world honestly.
@@ -61,11 +61,18 @@ public struct WorldTraining: Codable, Hashable, Sendable {
     public var sharpensPicture = true
     public init() {}
 
-    /// Steps for `seconds` of recordings: enough passes to learn a small set, without endless hours on a big one.
-    public static func automaticSteps(seconds: Double, clipSeconds: Double) -> Int {
-        let clips = seconds / max(clipSeconds, 0.1)
-        let passes = min(12, max(3, 60 / (seconds / 3600 + 1).squareRoot() / 6))
-        return max(1000, min(40000, Int(clips * passes / 100) * 100))
+    /// Steps for `seconds` of recordings. Grows with the square root of the data: ten minutes get
+    /// several passes, hundreds of hours get a long run but not an endless one.
+    public static func automaticSteps(seconds: Double, clipSeconds: Double, engine: WorldEngine = .waypoint) -> Int {
+        let clips = max(1, seconds / max(clipSeconds, 0.1)), k = engine == .waypoint ? 96.0 : 220.0
+        return Int((min(engine == .waypoint ? 36000 : 90000, max(engine == .waypoint ? 1200 : 4000, k * clips.squareRoot())) / 100).rounded()) * 100
+    }
+
+    /// How many of `total` steps practise long play. One of those takes about five times as long as
+    /// an ordinary step, and `selfPlayShare` is a share of the time.
+    public func selfPlaySteps(of total: Int) -> Int {
+        let s = min(1, max(0, selfPlayShare))
+        return Int(Double(total) * s / (s + 5 * (1 - s)))
     }
 }
 

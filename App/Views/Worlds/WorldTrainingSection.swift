@@ -8,7 +8,7 @@ struct WorldTrainingSection: View {
 
     var body: some View {
         let set = app.training.data(for: def)
-        let auto = WorldTraining.automaticSteps(seconds: set.seconds, clipSeconds: def.clipSeconds)
+        let auto = WorldTraining.automaticSteps(seconds: set.seconds, clipSeconds: def.clipSeconds, engine: def.engine)
         VStack(alignment: .leading, spacing: 18) {
             HStack(alignment: .top, spacing: 18) {
                 Rows(title: "Length") {
@@ -36,7 +36,7 @@ struct WorldTrainingSection: View {
             Rows(title: "What it practises", footer: "These can be changed between runs. The defaults work well for most games.") {
                 slider("Long memory", $def.training.longMemoryShare, 0 ... 0.8, 0.05, percent,
                        "Share of clips that reach far back in time, which teaches the world to remember places you drove or walked past.")
-                slider("Practising long play", $def.training.selfPlayShare, 0 ... 0.6, 0.05, { $0 == 0 ? "off" : percent($0) },
+                slider("Practising long play", $def.training.selfPlayShare, 0 ... 0.8, 0.05, { $0 == 0 ? "off" : percent($0) },
                        "Share of training spent going on from its own pictures. Keeps long play from slowly falling apart.")
                 slider("Hidden keys", $def.training.controlDropout, 0 ... 0.3, 0.01, { $0 == 0 ? "off" : percent($0) },
                        "Share of clips where the keys are hidden, so it also learns how the game moves by itself.")

@@ -57,7 +57,7 @@ final class WaypointTrainer {
     // MARK: Run
 
     func run() throws {
-        codec = try TinyCodec(url: job.pretrained(.codec))
+        codec = try TinyCodec(url: job.pretrained(.codec), decoder: FileManager.default.fileExists(atPath: job.package.pictureURL.path) ? job.package.pictureURL : nil)
         let weights = tunes ? try job.pretrained(.waypoint) : nil
         (data, held) = try job.prepareData(d, codec: codec)
         Memory.clearCache()
@@ -66,16 +66,18 @@ final class WaypointTrainer {
         try load()
         let plan = plan()
         job.emit(.log("\(plan.teacher) teacher steps, \(plan.player) player steps"))
-        total = step + plan.teacher + plan.player
+        let sharpen = d.training.sharpensPicture ? min(Self.pictureSteps, max(20, (plan.teacher + plan.player) / 2)) : 0
+        total = step + plan.teacher + plan.player + sharpen
         if plan.teacher > 0 { try learnGame(steps: plan.teacher) }
         if plan.player > 0, !job.control.isStopped { try practise(steps: plan.player) }
+        if sharpen > 0, !job.control.isStopped { try self.sharpen(steps: sharpen) }
     }
 
     /// How this run splits its steps. Player steps cost about five times as much as teacher steps.
     private func plan() -> (teacher: Int, player: Int) {
         let t = d.training
-        let all = t.steps > 0 ? t.steps : WorldTraining.automaticSteps(seconds: Double(data.totalChunks) * span / (tunes ? 2 : 1), clipSeconds: Double(T) * span)
-        let player = Int(Double(all) * t.selfPlayShare)
+        let all = t.steps > 0 ? t.steps : WorldTraining.automaticSteps(seconds: Double(data.totalChunks) * span / (tunes ? 2 : 1), clipSeconds: d.clipSeconds, engine: d.engine)
+        let player = t.selfPlaySteps(of: all)
         return (max(0, all - player), player)
     }
 

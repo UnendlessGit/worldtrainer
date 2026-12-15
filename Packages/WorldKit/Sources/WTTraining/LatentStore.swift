@@ -180,8 +180,8 @@ public final class ClipSampler {
 
     /// Longest clip any recording can give.
     public var longest: Int { files.map(\.chunks).max() ?? 0 }
-    public func random(_ r: Range<Double> = 0 ..< 1) -> Double { r.lowerBound + rng.next() * (r.upperBound - r.lowerBound) }
-    public func int(_ r: Range<Int>) -> Int { min(r.upperBound - 1, r.lowerBound + Int(rng.next() * Double(r.count))) }
+    public func random(_ r: Range<Double> = 0 ..< 1) -> Double { r.lowerBound + rng.unit() * (r.upperBound - r.lowerBound) }
+    public func int(_ r: Range<Int>) -> Int { min(r.upperBound - 1, r.lowerBound + Int(rng.unit() * Double(r.count))) }
 
     public func clip(_ T: Int) -> Clip? {
         if tables[T] == nil {
@@ -197,7 +197,7 @@ public final class ClipSampler {
         let t = tables[T]!
         guard let total = t.last, total > 0 else { return nil }
         for _ in 0 ..< 200 {
-            var x = rng.next() * total, lo = 0, hi = files.count
+            var x = rng.unit() * total, lo = 0, hi = files.count
             while lo + 1 < hi { let m = (lo + hi) / 2; if t[m] <= x { lo = m } else { hi = m } }
             x -= t[lo]
             let f = files[lo], a = activity[lo]
@@ -224,5 +224,5 @@ public struct SeededRandom {
         return z ^ (z >> 31)
     }
     /// 0 ..< 1
-    public mutating func next() -> Double { Double(bits() >> 11) * 0x1p-53 }
+    public mutating func unit() -> Double { Double(bits() >> 11) * 0x1p-53 }
 }
