@@ -92,7 +92,6 @@ extension WaypointTrainer {
         let adam = NamedAdam(p, loss: { p, a in [distance(draw(p, a[0]), a[1])] })
         let first = step
         var clock = Date(), timed = 0, recent: [Float] = []
-        total = max(total, step + steps)
         for k in 1 ... steps {
             job.control.wait()
             if job.control.isStopped { break }

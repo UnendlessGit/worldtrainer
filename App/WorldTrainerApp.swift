@@ -13,6 +13,8 @@ struct WorldTrainerMain {
 final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         guard LaunchMode.isHeadless else { return }
+        // Test runs say what went wrong and end, instead of leaving a crash alert on the screen.
+        NSSetUncaughtExceptionHandler { e in print("exception: \(e.name.rawValue): \(e.reason ?? "")"); fflush(stdout); _exit(86) }
         Task { @MainActor in
             await SelfTest.runIfRequested(app: .shared)
             await UISnapshotter.runIfRequested(app: .shared)

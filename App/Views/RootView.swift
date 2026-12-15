@@ -180,6 +180,7 @@ struct WindowStyler: NSViewRepresentable {
 
     final class Probe: NSView {
         private var observers: [NSObjectProtocol] = []
+        override var acceptsFirstResponder: Bool { true }
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
@@ -188,6 +189,10 @@ struct WindowStyler: NSViewRepresentable {
             w.titlebarAppearsTransparent = true
             w.titlebarSeparatorStyle = .none
             w.appearance = NSAppearance(named: .darkAqua)
+            // Without this the first text field (the Library's search) takes the keyboard at launch, and
+            // macOS hangs its one-time-code popover on it.
+            w.initialFirstResponder = self
+            DispatchQueue.main.async { [weak self] in if let self, w.firstResponder is NSTextView { w.makeFirstResponder(self) } }
             observers.forEach(NotificationCenter.default.removeObserver)
             observers = [NSWindow.willEnterFullScreenNotification, NSWindow.didEnterFullScreenNotification, NSWindow.didExitFullScreenNotification].map { name in
                 NotificationCenter.default.addObserver(forName: name, object: w, queue: .main) { _ in

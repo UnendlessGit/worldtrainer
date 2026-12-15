@@ -20,6 +20,9 @@ enum UISnapshotter {
         for _ in 0 ..< 100 where !app.library.loaded || mainWindow == nil { try? await Task.sleep(for: .milliseconds(100)) }
         guard let window = mainWindow else { return fail("no visible window") }
         let frame = window.frame
+        // SwiftUI is still sizing a new window for a moment. Resizing it in the middle of that made AppKit
+        // throw a few times (only ever here, on slow launches).
+        try? await Task.sleep(for: .seconds(0.8))
         if let s = LaunchMode.value("--window-size")?.split(separator: "x").compactMap({ Double($0) }), s.count == 2 {
             // The size of what is below the title bar.
             window.setFrame(NSRect(x: frame.minX, y: frame.minY, width: s[0], height: s[1] + frame.height - window.contentLayoutRect.height), display: true)

@@ -52,8 +52,8 @@ public final class WaypointGraph {
             if let f = first { v = v + (f - v) * weight(p, Waypoint.block(i, "attn.v_lamb")) } else { first = v }
             if returnsCache { kept.append((k, v)) }
             if let old = cache?[i] { k = concatenated([old.keys, k], axis: 2); v = concatenated([old.values, v], axis: 2) }
-            let mask: MLXFast.ScaledDotProductAttentionMaskMode = masks.map { .array(shape.isGlobal(i) ? $0.global : $0.local) } ?? .none
-            let o = MLXFast.scaledDotProductAttention(queries: q, keys: repeated(k, count: shape.heads / shape.kvHeads, axis: 1), values: repeated(v, count: shape.heads / shape.kvHeads, axis: 1), scale: 0.125, mask: mask)
+            let o = attend(q, repeated(k, count: shape.heads / shape.kvHeads, axis: 1), repeated(v, count: shape.heads / shape.kvHeads, axis: 1),
+                           mask: masks.map { shape.isGlobal(i) ? $0.global : $0.local }, chunks: T)
             x = x + a[2] * lin(p, Waypoint.block(i, "attn.out_proj"), o.transposed(0, 2, 1, 3).reshaped(B, TN, D)).reshaped(B, T, N, D)
             if shape.hasControls(i) {
                 let f = "ctrl_mlpfusion."
@@ -64,6 +64,18 @@ public final class WaypointGraph {
         let f = MLX.split(matmul(silu(cond), weight(p, "out_norm.fc.weight").T), parts: 2, axis: -1)
         x = silu(rms(x) * (1 + f[0]) + f[1])
         return (matmul(x, weight(p, "pout")) + weight(p, "bout"), kept)
+    }
+
+    /// Attention where no chunk sees a later one. Done in a few blocks of chunks that each read only
+    /// the past (the mask would throw the rest away): the same result for half the work and memory.
+    private func attend(_ q: MLXArray, _ k: MLXArray, _ v: MLXArray, mask: MLXArray?, chunks T: Int) -> MLXArray {
+        guard let mask else { return MLXFast.scaledDotProductAttention(queries: q, keys: k, values: v, scale: 0.125, mask: .none) }
+        let N = shape.tokens, blocks = k.dim(2) == T * N && T >= 8 ? 4 : 1
+        if blocks == 1 { return MLXFast.scaledDotProductAttention(queries: q, keys: k, values: v, scale: 0.125, mask: .array(mask)) }
+        return concatenated((0 ..< blocks).map { b in
+            let a = T * b / blocks * N, z = T * (b + 1) / blocks * N
+            return MLXFast.scaledDotProductAttention(queries: q[0..., 0..., a ..< z], keys: k[0..., 0..., ..<z], values: v[0..., 0..., ..<z], scale: 0.125, mask: .array(mask[a ..< z, ..<z]))
+        }, axis: 2)
     }
 
     /// Who sees whom. `queries` and `keys` are chunk numbers; the first `keys.count`

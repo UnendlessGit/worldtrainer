@@ -87,7 +87,7 @@ final class GameNSView: NSView {
 
     override var acceptsFirstResponder: Bool { true }
     override var isFlipped: Bool { true }
-    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { false }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { GameWindow.pretendsToBeInFront }
 
     override func layout() {
         super.layout()

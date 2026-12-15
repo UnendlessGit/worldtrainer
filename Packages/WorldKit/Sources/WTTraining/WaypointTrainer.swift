@@ -64,38 +64,49 @@ final class WaypointTrainer {
         if let weights { base = try Waypoint.loadBase(weights) }
         graph = WaypointGraph(base: base, shape: shape)
         try load()
-        let plan = plan()
-        job.emit(.log("\(plan.teacher) teacher steps, \(plan.player) player steps"))
-        let sharpen = d.training.sharpensPicture ? min(Self.pictureSteps, max(20, (plan.teacher + plan.player) / 2)) : 0
-        total = step + plan.teacher + plan.player + sharpen
-        if plan.teacher > 0 { try learnGame(steps: plan.teacher) }
-        if plan.player > 0, !job.control.isStopped { try practise(steps: plan.player) }
-        if sharpen > 0, !job.control.isStopped { try self.sharpen(steps: sharpen) }
+        var run = plan()
+        // A run that was stopped halfway goes on where it was; anything else is a new run from here.
+        let file = job.package.url.appendingPathComponent("run.json"), dec = JSONDecoder()
+        if let old = (try? Data(contentsOf: file)).flatMap({ try? dec.decode(Run.self, from: $0) }), old.settings == run.settings, step >= old.start, step < old.end { run = old }
+        try? JSONEncoder().encode(run).write(to: file, options: .atomic)
+        runStart = run.start; total = run.end
+        let done = step - run.start
+        if done < run.teacher { try learnGame(from: done, to: run.teacher) }
+        if run.player > 0, done < run.teacher + run.player, !job.control.isStopped { try practise(from: max(0, done - run.teacher), to: run.player) }
+        if run.picture > 0, !job.control.isStopped { try sharpen(steps: run.picture) }
+        if !job.control.isStopped { try? FileManager.default.removeItem(at: file) }
     }
 
+    /// One run: where it began and how many steps each stage gets.
+    struct Run: Codable { var start: Int, teacher: Int, player: Int, picture: Int, settings: String; var end: Int { start + teacher + player + picture } }
+
     /// How this run splits its steps. Player steps cost about five times as much as teacher steps.
-    private func plan() -> (teacher: Int, player: Int) {
+    private func plan() -> Run {
         let t = d.training
         let all = t.steps > 0 ? t.steps : WorldTraining.automaticSteps(seconds: Double(data.totalChunks) * span / (tunes ? 2 : 1), clipSeconds: d.clipSeconds, engine: d.engine)
         let player = t.selfPlaySteps(of: all)
-        return (max(0, all - player), player)
+        let key = "\(t.steps)|\(t.learningRate)|\(t.selfPlayShare)|\(t.sharpensPicture)|\(t.longMemoryShare)|\(d.folders.sorted())"
+        return Run(start: step, teacher: max(0, all - player), player: player, picture: t.sharpensPicture ? min(Self.pictureSteps, max(20, all / 2)) : 0, settings: key)
     }
 
     // MARK: Checkpoints
 
     func load() throws {
-        let last = job.package.checkpoints().filter { job.request.resumeFrom == nil || $0.name == job.request.resumeFrom }.max { $0.step < $1.step }
+        let last = job.package.checkpoints().filter { job.request.resumeFrom == nil || $0.name == job.request.resumeFrom }.max { ($0.step, $0.isBest ? 0 : 1) < ($1.step, $1.isBest ? 0 : 1) }
         if let last {
             step = last.step
             let dir = job.package.checkpoint(last.name)
-            let t = try? loadArrays(url: dir.appendingPathComponent("trainer.safetensors"))
-            teacher = Self.part(t ?? [:], "teacher.") ?? newTeacher()
-            restored = t ?? [:]
-            player = try loadArrays(url: job.package.weights(last.name)).mapValues { $0.asType(.float32) }
+            let t = (try? loadArrays(url: dir.appendingPathComponent("trainer.safetensors"))) ?? [:]
+            let weights = try loadArrays(url: job.package.weights(last.name)).mapValues { $0.asType(.float32) }
+            teacher = Self.part(t, "teacher.") ?? (tunes ? newTeacher() : weights)
+            restored = t.merging((try? loadArrays(url: job.package.optimizer(last.name))) ?? [:]) { $1 }
+            // Before the second stage there is no player yet, only a teacher.
+            if t["stage.player"] != nil { player = weights }
         } else if let u = job.request.startWeights {
-            player = try loadArrays(url: u).mapValues { $0.asType(.float32) }
-            let t = try? loadArrays(url: u.deletingLastPathComponent().appendingPathComponent("trainer.safetensors"))
-            teacher = Self.part(t ?? [:], "teacher.") ?? newTeacher()
+            let weights = try loadArrays(url: u).mapValues { $0.asType(.float32) }
+            let t = (try? loadArrays(url: u.deletingLastPathComponent().appendingPathComponent("trainer.safetensors"))) ?? [:]
+            teacher = Self.part(t, "teacher.") ?? (tunes ? newTeacher() : weights)
+            if t["stage.player"] != nil { player = weights }
         } else {
             teacher = newTeacher()
         }
@@ -112,16 +123,22 @@ final class WaypointTrainer {
         return p.isEmpty ? nil : Dictionary(uniqueKeysWithValues: p.map { (String($0.key.dropFirst(prefix.count)), $0.value) })
     }
 
-    func save(_ name: String, score: Double?, extra: Parameters = [:]) throws {
+    /// `critic`: what else the next run needs. `moments`: the optimizers' state, big, so only the newest checkpoint keeps it.
+    func save(_ name: String, score: Double?, critic: Parameters = [:], moments: Parameters = [:]) throws {
         job.emit(.phase(.saving, ""))
         let fm = FileManager.default, dir = job.package.checkpoint(name), tmp = job.package.checkpoint("." + name + ".partial")
         try? fm.removeItem(at: tmp)
         try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
         let p = player.isEmpty ? (tunes ? newTeacher() : teacherAverage?.values ?? teacher) : player
         try MLX.save(arrays: p.mapValues { $0.asType(.bfloat16) }, url: tmp.appendingPathComponent("weights.safetensors"))
-        var t = Dictionary(uniqueKeysWithValues: (teacherAverage?.values ?? teacher).map { ("teacher." + $0.key, $0.value.asType(.float32)) })
-        t.merge(extra) { $1 }
+        var t = Dictionary(uniqueKeysWithValues: (teacherAverage?.values ?? teacher).map { ("teacher." + $0.key, $0.value.asType(.bfloat16)) })
+        for (k, v) in critic { t["critic." + k] = v.asType(.bfloat16) }
+        if !player.isEmpty { t["stage.player"] = MLXArray(Int32(1)) }
         try MLX.save(arrays: t, url: tmp.appendingPathComponent("trainer.safetensors"))
+        if !moments.isEmpty {
+            try MLX.save(arrays: moments, url: tmp.appendingPathComponent("optimizer.safetensors"))
+            for c in job.package.checkpoints() { try? fm.removeItem(at: job.package.optimizer(c.name)) }
+        }
         try? fm.removeItem(at: dir)
         try fm.moveItem(at: tmp, to: dir)
         let info = CheckpointInfo(name: name, step: step, heldOut: score, playable: tunes ? !player.isEmpty : nil)
@@ -187,20 +204,21 @@ final class WaypointTrainer {
         return [sum(each * w) / maximum(sum(w), MLXArray(Float(1)))]
     }
 
-    private func learnGame(steps: Int) throws {
+    private func learnGame(from begin: Int, to steps: Int) throws {
         job.emit(.phase(.training, ""))
         if teacherAdam == nil {
             teacherAverage = MovingAverage(teacher, decay: 0.998)
             teacherAdam = NamedAdam(teacher, rateShare: share, loss: { [unowned self] in self.teacherLoss($0, $1) })
+            teacherAdam.load(restored, prefix: "teacher-adam.")
         }
-        let first = step
+        let first = step - begin
         var clock = Date(), timed = 0
-        for k in 1 ... steps {
+        for k in begin + 1 ... steps {
             job.control.wait()
             if job.control.isStopped { break }
             let b = batch(), n = noise(clean: b.clean), m = masks(b.positions)
             let c = data.random() < d.training.controlDropout ? b.controls * 0 : b.controls
-            let rate = d.training.learningRate * (tunes ? 1 : 3) * min(1, Double(k) / (tunes ? 100 : 500)) * (0.05 + 0.95 * 0.5 * (1 + cos(.pi * Double(k) / Double(steps))))
+            let rate = d.training.learningRate * (tunes ? 1 : 3) * min(1, Double(teacherAdam.step + 1) / (tunes ? 100 : 500)) * (0.05 + 0.95 * 0.5 * (1 + cos(.pi * Double(k) / Double(steps))))
             let shape = [1, T, N, shape.patchWidth]
             let (p, out) = teacherAdam.update(teacher, rate: Float(rate), inputs: [
                 b.z.expandedDimensions(axis: 0), c.expandedDimensions(axis: 0), MLXArray(b.positions.map(Int32.init), [1, T]),
@@ -210,7 +228,7 @@ final class WaypointTrainer {
             eval(out + Array(p.values) + teacherAdam.arrays + Array(teacherAverage.values.values))
             step = first + k; chunksSeen += Double(T)
             losses.append(out[0].item(Float.self)); timed += 1
-            if k == 3 { clock = Date(); timed = 0; Memory.peakMemory = 0 } // leave compiling out of the pace
+            if k == begin + 3 { clock = Date(); timed = 0; Memory.peakMemory = 0 } // leave compiling out of the pace
             if k % 10 == 0 {
                 if timed > 0 { secondsPerStep = Date().timeIntervalSince(clock) / Double(timed) }
                 if timed >= 100 { clock = Date(); timed = 0 }
@@ -221,12 +239,12 @@ final class WaypointTrainer {
                 let m = check(teacherAverage.values)
                 job.emit(.validation(m))
                 if k % d.training.previewEvery == 0 || k == steps { try preview(playable(teacherAverage.values), schedule: (0 ... 16).map { 1 - Float($0) / 16 }, seconds: 6) }
-                try save("step-\(step)", score: nil)
+                try save("step-\(step)", score: nil, moments: teacherAdam.state(prefix: "teacher-adam."))
                 job.emit(.phase(.training, ""))
                 clock = Date(); timed = 0
             }
         }
-        if job.control.isStopped, step > first { try save("step-\(step)", score: nil) }
+        if job.control.isStopped, step > first + begin { try save("step-\(step)", score: nil, moments: teacherAdam.state(prefix: "teacher-adam.")) }
     }
 
     func progress(rate: Double, phase: TrainingPhase = .training) {

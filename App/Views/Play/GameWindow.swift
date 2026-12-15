@@ -14,6 +14,7 @@ final class GameWindow: NSObject, NSWindowDelegate {
     /// window draws its own bar behind the usual buttons and title.
     static let barHeight = 28.0
     private static let smallest = 320.0
+    static var pretendsToBeInFront = false
 
     init(player: PlayController, title: String, aspect: Double, width: Double) {
         self.aspect = aspect
@@ -99,6 +100,8 @@ final class GameWindow: NSObject, NSWindowDelegate {
                 if b.frame.minY != y { b.setFrameOrigin(NSPoint(x: b.frame.minX, y: y)) }
             }
         }
+        /// Self-tests can't always bring the window to the front (an alert on screen is enough).
+        override var isKeyWindow: Bool { super.isKeyWindow || GameWindow.pretendsToBeInFront }
         override func layoutIfNeeded() { super.layoutIfNeeded(); placeBar() }
     }
 

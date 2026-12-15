@@ -108,7 +108,7 @@ extension WaypointTrainer {
 
     // MARK: Training
 
-    func practise(steps: Int) throws {
+    func practise(from begin: Int, to steps: Int) throws {
         job.emit(.phase(.selfPlay, ""))
         // A fine-tuned player starts as the pretrained one, already fast; a from-scratch one starts as its teacher.
         if player.isEmpty { player = tunes ? Waypoint.makeTunable(base, rank: d.training.rank, seed: 1) : teacherAverage?.values ?? teacher }
@@ -143,15 +143,14 @@ extension WaypointTrainer {
         restored = [:]
         bake(s)
         // Everything the teacher trained on (its moments) can go now.
-        let teacherMoments = teacherAdam?.state(prefix: "teacher-adam.") ?? [:]
         teacherAdam = nil
         Memory.clearCache()
 
         func noise() -> Float { let u = Float(0.02 + 0.96 * data.random()); return 2 * u / (1 + u) }
         func clean(_ p: Parameters, _ x: MLXArray, _ rest: [MLXArray]) -> MLXArray { let r = s.clean([x] + rest + names.map { p[$0]! })[0]; eval(r); return r }
-        let warm = criticAdam.step == 0 ? Self.criticWarmUp : 0, first = step
+        let warm = criticAdam.step == 0 ? Self.criticWarmUp : 0, first = step - begin
         var clock = Date(), timed = 0, gaps: [Float] = []
-        for k in (1 - warm) ... steps {
+        for k in (begin + 1 - warm) ... steps {
             job.control.wait()
             if job.control.isStopped { break }
             if s.drive == nil || s.drive!.position + K > s.drive!.length || data.random() > 0.5 { s.drive = newDrive(s) }
@@ -172,7 +171,7 @@ extension WaypointTrainer {
             let known = fromStart ? H : 0
             func levels(_ f: () -> Float) -> MLXArray { MLXArray((0 ..< H + K).map { $0 < known ? 0 : f() }, [1, H + K]) }
 
-            if k > 0 {
+            if k > begin {
                 let n = noise(), sig = levels { n }, w = sig.reshaped(1, H + K, 1, 1), noisy = (1 - w) * whole + w * MLXRandom.normal(whole.shape)
                 let own = clean(s.critic, noisy, [sig, controls, at, m.local, m.global])
                 var real = clean(frozen, noisy, [sig, controls, at, m.local, m.global])
@@ -180,7 +179,7 @@ extension WaypointTrainer {
                 let a = own[0..., H...], b = real[0..., H...]
                 let size = maximum(mean(abs(drawn - b), axes: [2, 3], keepDims: true), MLXArray(Float(0.02)))
                 let target = drawn - (a - b) / size
-                let rate = 3e-5 * d0Rate * min(1, Double(k) / 20)
+                let rate = 3e-5 * d0Rate * min(1, Double(playerAdam.step + 1) / 20)
                 let (p, out) = playerAdam.update(player, rate: Float(rate), inputs: [target] + inputs)
                 player = p; s.average.add(p)
                 let gap = mean(abs(a - b))
@@ -194,9 +193,9 @@ extension WaypointTrainer {
                 s.critic = p
                 eval(out + Array(p.values) + criticAdam.arrays)
             }
-            if k <= 0 { if k == 0 || k % 10 == 0 { job.emit(.phase(.selfPlay, "Getting ready")) }; continue }
+            if k <= begin { if k % 10 == 0 { job.emit(.phase(.selfPlay, "Getting ready")) }; continue }
             step = first + k; chunksSeen += Double(K); timed += 1
-            if k == 3 { clock = Date(); timed = 0 }
+            if k == begin + 3 { clock = Date(); timed = 0 }
             if k % 10 == 0 { Memory.clearCache() }
             if k % 5 == 0 {
                 if timed > 0 { secondsPerStep = Date().timeIntervalSince(clock) / Double(timed) }
@@ -209,27 +208,23 @@ extension WaypointTrainer {
                 let weights = playable(s.average.values), metrics = longCheck(weights)
                 job.emit(.validation(metrics))
                 try preview(weights, schedule: Self.playSchedule, seconds: 12)
-                try savePlayer(s, metrics, teacherMoments)
+                try savePlayer(s, metrics)
                 job.emit(.phase(.selfPlay, ""))
                 clock = Date(); timed = 0
             }
         }
-        if job.control.isStopped, step > first { try savePlayer(s, nil, teacherMoments) }
+        if job.control.isStopped, step > first + begin { try savePlayer(s, nil) }
     }
 
     private var d0Rate: Double { d.training.learningRate / 1e-4 }
 
-    private func savePlayer(_ s: Practice, _ m: WorldMetrics?, _ teacherMoments: Parameters) throws {
+    private func savePlayer(_ s: Practice, _ m: WorldMetrics?) throws {
         let trained = player
         player = s.average.values
         defer { player = trained }
-        var extra = Dictionary(uniqueKeysWithValues: s.critic.map { ("critic." + $0.key, $0.value.asType(.bfloat16)) })
-        extra.merge(s.criticAdam.state(prefix: "critic-adam.")) { $1 }; extra.merge(s.playerAdam.state(prefix: "player-adam.")) { $1 }
-        extra.merge(teacherMoments) { $1 }
-        try save("step-\(step)", score: m?.heldOut, extra: extra)
-        guard let m else { return }
         let best = job.package.checkpoints().first { $0.isBest && $0.playable != false }
-        if best?.heldOut == nil || m.heldOut < best!.heldOut! { try save(WorldPackage.best, score: m.heldOut, extra: extra) }
+        if let m, best?.heldOut == nil || m.heldOut < best!.heldOut! { try save(WorldPackage.best, score: m.heldOut, critic: s.critic) }
+        try save("step-\(step)", score: m?.heldOut, critic: s.critic, moments: s.criticAdam.state(prefix: "critic-adam.").merging(s.playerAdam.state(prefix: "player-adam.")) { $1 })
     }
 
     /// Plays held-out recordings' controls for ten seconds from a real start and compares with what really happened.

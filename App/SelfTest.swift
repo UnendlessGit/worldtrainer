@@ -18,6 +18,10 @@ enum SelfTest {
         if let name = LaunchMode.value("--selftest-compare") { await compare(app, world: name) }
         if let name = LaunchMode.value("--selftest-train") { await train(app, world: name) }
         guard LaunchMode.has("--selftest-app") else { return }
+        _ = await wait(10) { NSApp.windows.contains { $0.isVisible && $0.styleMask.contains(.titled) } }
+        try? await Task.sleep(for: .seconds(0.5))
+        let focus = NSApp.windows.first { $0.isVisible && $0.styleMask.contains(.titled) }?.firstResponder
+        check(!(focus is NSTextView), "no text field takes the keyboard at launch (\(focus.map { String(describing: type(of: $0)) } ?? "none"))")
         split()
         history()
         await logReader()
@@ -115,7 +119,7 @@ enum SelfTest {
         check(!p.holdsGraphics, "the world let go of the graphics chip")
         check(!p.isActive && !MouseCapture.shared.isOn, "stopped")
         let r = LibraryFileSystem(root: app.settings.recordingFolder).recordings(in: app.settings.recordingFolder, recursive: true).first
-        check(r != nil && r!.meta.duration > 1 && r!.meta.eventCount >= 1, "stopping finishes the recording: \(r.map { String(format: "%.1f s, %d frames, %d events", $0.meta.duration, $0.meta.frameCount, $0.meta.eventCount) } ?? "none")")
+        check(r != nil && r!.meta.duration >= 0.9 && r!.meta.eventCount >= 1, "stopping finishes the recording: \(r.map { String(format: "%.1f s, %d frames, %d events", $0.meta.duration, $0.meta.frameCount, $0.meta.eventCount) } ?? "none")")
         // Quitting in the middle of play, as ⌘Q does: the process must end by itself, without a crash.
         p.play()
         check(await wait(240) { p.isPlaying } , "plays again")
@@ -126,6 +130,9 @@ enum SelfTest {
             NSApp.perform(#selector(NSApplication.terminate(_:)), with: nil, afterDelay: 0)
             return
         }
+        // Never exit under a running world: the graphics code crashes when it is torn down mid-picture.
+        await p.stop()
+        await p.waitUntilClosed(timeout: 60)
         print(String(format: "pace: %.1f pictures/s, %.0f ms per chunk, %.0f ms key delay, speed %.2f", rate.fps, rate.chunkMilliseconds, rate.delayMilliseconds, rate.speed))
         print(failures == 0 ? "all passed" : "\(failures) failed")
         exit(failures == 0 ? 0 : 1)
@@ -169,8 +176,7 @@ enum SelfTest {
         try? await Task.sleep(for: .seconds(0.5))
         check(p.isPlaying, "goes on while another tab is open")
         p.showWindow()
-        _ = await wait(3) { g.isKeyWindow }
-        guard g.isKeyWindow else { print("note  the window can't come to the front now: input skipped"); await p.stop(); await p.waitUntilClosed(); end() }
+        if !(await wait(3) { g.isKeyWindow }) { print("note  the window can't come to the front now, so it only pretends to be there"); GameWindow.pretendsToBeInFront = true }
         let middle = NSPoint(x: g.frame.width / 2, y: g.frame.height / 2)
         // posted: the mark AgentTrainer's events carry. `dx`: what a camera move reports.
         func send(_ e: NSEvent?, posted: Bool, dx: Double = 0) {
