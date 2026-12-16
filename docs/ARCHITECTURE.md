@@ -67,6 +67,9 @@ the layers in and out of the latents at a tenth of the rate.
 3. **Sharpening the picture.** The decoder is fine-tuned on the game (pixels, edges, and the frozen encoder's
    own features), and kept only if held-out footage really looks better.
 
+   Tried and dropped: pairing pictures the world had redrawn with the real ones, to remove the faint dot grid on
+   smooth surfaces. The grid stayed, pictures got softer and the long-play score slightly worse (0.181 from 0.173).
+
 ## Checks
 
 - *Next-picture error* on held-out recordings, at the noise levels Play uses.
