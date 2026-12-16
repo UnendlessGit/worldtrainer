@@ -121,8 +121,25 @@ final class WaypointTrainer {
         teacher = teacher.mapValues { $0.asType(.float32) }
         eval(Array(teacher.values) + Array(player.values))
         runStart = step
+        if let r = restored["run.random"], r.size == 2 { let v = r.asArray(UInt64.self); data.place = v[0]; rng.state = v[1] }
+        else if step > 0 { data.reseed(UInt64(step) + 1); rng = SeededRandom(UInt64(step) + 7) } // an older checkpoint: at least not the first clips again
     }
     var restored: Parameters = [:]
+
+    /// What going on later needs besides the optimizers' state: where the random picks are, and the latest losses.
+    func place(_ losses: [Float]) -> Parameters {
+        var p = ["run.random": MLXArray([data.place, rng.state])]
+        if !losses.isEmpty { p["run.losses"] = MLXArray(Array(losses.suffix(50))) }
+        return p
+    }
+    /// The latest losses of a stage that was stopped after `done` steps, so their average goes on instead
+    /// of starting over from a single step. An older checkpoint doesn't have them, but the log has their average.
+    func earlierLosses(_ phase: TrainingPhase, done: Int) -> [Float] {
+        guard done > 0 else { return [] }
+        if let l = restored["run.losses"] { return l.asArray(Float.self) }
+        guard let p = job.package.log().last(where: { $0.progress.map { $0.phase == phase && $0.step <= step } ?? false })?.progress, step - p.step < 10, p.loss.isFinite else { return [] }
+        return [Float](repeating: Float(p.loss), count: min(50, done))
+    }
     /// What Play uses. Empty until the second stage starts: then the pretrained model plays as it came.
     var player: Parameters = [:]
 
@@ -222,6 +239,7 @@ final class WaypointTrainer {
             teacherAdam = NamedAdam(teacher, rateShare: share, loss: { [unowned self] in self.teacherLoss($0, $1) })
             teacherAdam.load(restored, prefix: "teacher-adam.")
         }
+        losses = earlierLosses(.training, done: begin)
         let first = step - begin
         var clock = Date(), timed = 0
         for k in begin + 1 ... steps {
@@ -248,7 +266,7 @@ final class WaypointTrainer {
             let checks = k % d.training.validateEvery == 0 || k == steps, shows = k % d.training.previewEvery == 0 || k == steps
             if checks || shows {
                 // Saved first, so stopping during a check loses nothing.
-                if checks { try save("step-\(step)", score: nil, moments: teacherAdam.state(prefix: "teacher-adam.")) }
+                if checks { try saveTeacher() }
                 job.emit(.phase(.validating, ""))
                 if checks, let m = check(teacherAverage.values) { job.emit(.validation(m)) }
                 if shows, !job.control.isStopped { try preview(playable(teacherAverage.values), schedule: (0 ... 16).map { 1 - Float($0) / 16 }, seconds: 6) }
@@ -256,8 +274,9 @@ final class WaypointTrainer {
                 clock = Date(); timed = 0
             }
         }
-        if job.control.isStopped, step > first + begin, !isSaved { try save("step-\(step)", score: nil, moments: teacherAdam.state(prefix: "teacher-adam.")) }
+        if job.control.isStopped, step > first + begin, !isSaved { try saveTeacher() }
     }
+    private func saveTeacher() throws { try save("step-\(step)", score: nil, moments: teacherAdam.state(prefix: "teacher-adam.").merging(place(losses)) { $1 }) }
 
     /// This very step is already in a checkpoint.
     var isSaved: Bool { job.package.checkpoints().contains { $0.name == "step-\(step)" && $0.step == step && $0.date > started } }

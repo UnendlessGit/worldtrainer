@@ -95,6 +95,7 @@ extension WaypointTrainer {
         guard let held, held.longest >= shape.framesPerChunk else { return nil }
         let f = shape.framesPerChunk, few = f == 1 ? 1 : 2
         func pictures(_ s: ClipSampler, _ n: Int) -> MLXArray? {
+            let place = s.place; defer { s.place = place } // training goes on picking where it was
             s.reseed(5)
             var out: [MLXArray] = []
             while out.count < n, goesOn, let c = s.clip(few) {

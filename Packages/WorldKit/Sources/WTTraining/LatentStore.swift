@@ -234,6 +234,8 @@ public final class ClipSampler {
     public func int(_ r: Range<Int>) -> Int { min(r.upperBound - 1, r.lowerBound + Int(rng.unit() * Double(r.count))) }
 
     func reseed(_ s: UInt64) { rng = SeededRandom(s) }
+    /// Where the random picks are. Kept in checkpoints, so going on picks new clips instead of the first ones again.
+    var place: UInt64 { get { rng.state } set { rng.state = newValue } }
     /// How likely a clip of `T` chunks starts at `j` (never when it touches a part that is left out).
     private func weight(_ f: Int, _ j: Int, _ T: Int) -> Double {
         blocked[f][j + T] == blocked[f][j] ? 0.1 + Double(activity[f][j + T] - activity[f][j]) / Double(T) : 0
@@ -267,11 +269,11 @@ public final class ClipSampler {
 extension Array { subscript(safe i: Int) -> Element? { indices.contains(i) ? self[i] : nil } }
 
 public struct SeededRandom {
-    private var s: UInt64
-    public init(_ seed: UInt64) { s = seed &+ 0x9E37_79B9_7F4A_7C15 }
+    public var state: UInt64
+    public init(_ seed: UInt64) { state = seed &+ 0x9E37_79B9_7F4A_7C15 }
     public mutating func bits() -> UInt64 {
-        s = s &+ 0x9E37_79B9_7F4A_7C15
-        var z = s
+        state = state &+ 0x9E37_79B9_7F4A_7C15
+        var z = state
         z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9; z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
         return z ^ (z >> 31)
     }

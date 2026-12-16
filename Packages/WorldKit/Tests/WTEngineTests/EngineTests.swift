@@ -76,6 +76,44 @@ struct EngineTests {
         #expect(turning > 100) // eventful moments come up more often than their share (17 of 29 starts)
         #expect(s.controls.first?.index == 65)
     }
+    /// Stopping and going on must not pick the first clips again, nor forget what a usual gradient is.
+    @Test func goingOnPicksUpWhereItStopped() throws {
+        let u = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".wtl"), n = 400, size = 8
+        defer { try? FileManager.default.removeItem(at: u) }
+        try LatentFile.write(u, latents: Data(count: n * size * 2), size: size, controls: (0 ..< n).map { _ in ControlVector() }, motion: [Float](repeating: 1, count: n),
+                             leftOut: [Bool](repeating: false, count: n), aspect: 1.6)
+        let f = try LatentFile(u), a = ClipSampler([f], seed: 1), b = ClipSampler([f], seed: 1)
+        let first = (0 ..< 20).map { _ in a.clip(8)!.start }
+        b.place = a.place
+        let next = (0 ..< 20).map { _ in a.clip(8)!.start }
+        #expect((0 ..< 20).map { _ in b.clip(8)!.start } == next && next != first)
+
+        func loss(_ p: [String: MLXArray], _ x: [MLXArray]) -> [MLXArray] { [sum(p["x"]! * x[0])] } // its gradient is the input
+        var p = ["x": MLXArray.zeros([1])], one = NamedAdam(["x": MLXArray.zeros([1])], loss: loss)
+        for _ in 0 ..< 20 { let (q, l) = one.update(p, rate: 0, inputs: [MLXArray([0.01] as [Float])]); p = q; eval(l + one.arrays) }
+        let saved = one.state(prefix: "a."), before = one.v[0].item(Float.self)
+        one = NamedAdam(p, loss: loss); one.load(saved, prefix: "a.")
+        let (_, l) = one.update(p, rate: 0, inputs: [MLXArray([1] as [Float])]); eval(l + one.arrays)
+        #expect(one.v[0].item(Float.self) < before * 2) // a gradient 100 times the usual counts as three times, not a hundred
+    }
+    /// The first loss after a stop is an average that goes on, not one lucky or unlucky step.
+    @Test func lossGoesOnAfterAStop() throws {
+        let w = WorldPackage(url: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".wtworld"))
+        defer { try? FileManager.default.removeItem(at: w.url) }
+        try FileManager.default.createDirectory(at: w.url, withIntermediateDirectories: true)
+        func line(_ step: Int, _ loss: Double, _ phase: TrainingPhase) throws -> Data {
+            try TrainingJSON.encoder().encode(WorldLogLine(progress: WorldProgress(step: step, totalSteps: 900, runStart: 0, loss: loss, learningRate: 0, secondsPerStep: 1, gameSecondsPerSecond: 1, passes: 0, peakMemoryGB: 1, phase: phase))) + [10]
+        }
+        try (line(90, 0.8, .training) + line(195, 0.3, .selfPlay) + line(205, 0.4, .selfPlay)).write(to: w.logURL)
+        let job = WorldTrainer(WorldTrainingRequest(world: w.url, trainRecordings: [], heldOutRecordings: [], cacheRoot: w.url, pretrainedRoot: w.url), control: TrainingControl()) { _ in }
+        let t = WaypointTrainer(job, WorldDefinition(name: "City", engine: .scratch))
+        t.step = 198
+        #expect(t.earlierLosses(.selfPlay, done: 98) == [Float](repeating: 0.3, count: 50))
+        #expect(t.earlierLosses(.selfPlay, done: 8).count == 8 && t.earlierLosses(.selfPlay, done: 0).isEmpty)
+        #expect(t.earlierLosses(.training, done: 98).isEmpty) // too long ago to mean anything
+        t.restored["run.losses"] = MLXArray([0.1, 0.5] as [Float])
+        #expect(t.earlierLosses(.selfPlay, done: 98) == [0.1, 0.5])
+    }
     @Test func tapsReachTheWorld() {
         let i = PlayInput()
         _ = i.read(spanSeconds: 0.25, sensitivity: 1)

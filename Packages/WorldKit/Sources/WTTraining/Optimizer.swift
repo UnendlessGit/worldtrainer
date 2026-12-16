@@ -56,7 +56,7 @@ public final class NamedAdam {
 
     /// Moments in half precision: plenty for resuming, and half the disk space.
     public func state(prefix: String) -> [String: MLXArray] {
-        var s: [String: MLXArray] = [prefix + "step": MLXArray(Int32(step))]
+        var s: [String: MLXArray] = [prefix + "step": MLXArray(Int32(step)), prefix + "usual": MLXArray([usual, Float(counted)])]
         for (i, n) in names.enumerated() { s[prefix + "m." + n] = m[i].asType(.bfloat16); s[prefix + "v." + n] = v[i].asType(.float32) }
         return s
     }
@@ -67,6 +67,8 @@ public final class NamedAdam {
             m[i] = a.asType(.float32); v[i] = b.asType(.float32)
         }
         step = Int(k.item(Int32.self))
+        // Without this, the first steps after a stop would let an odd example through.
+        if let u = s[prefix + "usual"]?.asArray(Float.self), u.count == 2 { usual = u[0]; counted = Int(u[1]); gradientNorm = MLXArray(usual) }
         eval(m + v)
     }
 }

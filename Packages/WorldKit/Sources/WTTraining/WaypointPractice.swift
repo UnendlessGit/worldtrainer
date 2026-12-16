@@ -149,6 +149,7 @@ extension WaypointTrainer {
         let playerAdam = NamedAdam(player, beta1: 0, rateShare: share, loss: { p, a in [0.5 * mean(square(guess(p, a[1...]) - a[0]))] })
         criticAdam.load(restored, prefix: "critic-adam."); playerAdam.load(restored, prefix: "player-adam.")
         let s = Practice(critic: critic, criticAdam: criticAdam, playerAdam: playerAdam, average: MovingAverage(player, decay: 0.995, share: 0.25), merge: merge, clean: wide, draw: draw)
+        var gaps = earlierLosses(.selfPlay, done: begin)
         restored = [:]
         bake(s)
         // Everything the teacher trained on (its moments) can go now.
@@ -158,7 +159,7 @@ extension WaypointTrainer {
         func noise() -> Float { let u = Float(0.02 + 0.96 * data.random()); return 2 * u / (1 + u) }
         func clean(_ p: Parameters, _ x: MLXArray, _ rest: [MLXArray]) -> MLXArray { let r = s.clean([x] + rest + names.map { p[$0]! })[0]; eval(r); return r }
         let warm = criticAdam.step == 0 ? Self.criticWarmUp : 0, first = step - begin
-        var clock = Date(), timed = 0, gaps: [Float] = [], dropped = 0
+        var clock = Date(), timed = 0, dropped = 0
         for k in (begin + 1 - warm) ... steps {
             job.control.wait()
             if job.control.isStopped { break }
@@ -223,17 +224,18 @@ extension WaypointTrainer {
             let t = self.d.training, checks = k % max(25, t.validateEvery * 2 / 5) == 0 || k == steps, shows = k % max(25, t.previewEvery / 5) == 0 || k == steps
             if checks || shows {
                 // Saved first, so stopping during a check loses nothing.
-                let saved = checks ? try savePlayer(s) : nil
+                let saved = checks ? try savePlayer(s, losses: gaps) : nil
                 job.emit(.phase(.validating, ""))
                 if dropped > 0 { job.emit(.log("\(dropped) drives that fell apart were left out")); dropped = 0 }
                 let weights = playable(s.average.values)
                 if let saved, let m = longCheck(weights) { job.emit(.validation(m)); try score(saved, m) }
                 if shows, !job.control.isStopped { try preview(weights, schedule: Self.playSchedule, seconds: 12) }
+                MLXRandom.seed(UInt64(data.int(0 ..< 1 << 40))) // checks always use the same noise; practice shouldn't
                 job.emit(.phase(.selfPlay, ""))
                 clock = Date(); timed = 0
             }
         }
-        if job.control.isStopped, step > first + begin, !isSaved { try savePlayer(s) }
+        if job.control.isStopped, step > first + begin, !isSaved { try savePlayer(s, losses: gaps) }
         player = s.average.values // what Play uses, and what the next stage should see
     }
 
@@ -268,11 +270,12 @@ extension WaypointTrainer {
 
     private var d0Rate: Double { d.training.learningRate / 1e-4 }
 
-    private func savePlayer(_ s: Practice) throws -> CheckpointInfo {
+    @discardableResult
+    private func savePlayer(_ s: Practice, losses: [Float]) throws -> CheckpointInfo {
         let trained = player
         player = s.average.values
         defer { player = trained }
-        return try save("step-\(step)", score: nil, critic: s.critic, moments: s.criticAdam.state(prefix: "critic-adam.").merging(s.playerAdam.state(prefix: "player-adam.")) { $1 })
+        return try save("step-\(step)", score: nil, critic: s.critic, moments: s.criticAdam.state(prefix: "critic-adam.").merging(s.playerAdam.state(prefix: "player-adam.")) { $1 }.merging(place(losses)) { $1 })
     }
 
     /// Writes a checkpoint's score into it, and keeps a copy as the best one if it is.
