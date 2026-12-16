@@ -31,8 +31,9 @@ enum TrainCommand {
     }
 
     /// Trains a world from the command line, with the same code the app's engine runs.
-    static func run(world: String, library: String, cache: String?, pretrained: String?, from: String?) throws {
-        let r = try request(world: world, library: library, cache: cache, pretrained: pretrained, from: from)
+    static func run(world: String, library: String, cache: String?, pretrained: String?, from: String?, only: String?) throws {
+        var r = try request(world: world, library: library, cache: cache, pretrained: pretrained, from: from)
+        r.only = only.flatMap { ["learning": .training, "practice": .selfPlay, "picture": .picture][$0] }
         print("\(r.trainRecordings.count) recordings to learn from, \(r.heldOutRecordings.count) held out")
         let control = TrainingControl()
         signal(SIGINT, SIG_IGN)

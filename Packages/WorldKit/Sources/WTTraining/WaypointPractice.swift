@@ -43,12 +43,21 @@ extension WaypointTrainer {
     /// The player's weights baked into the base, for drawing fast.
     private func bake(_ s: Practice) {
         guard tunes else { s.merged = player.mapValues { $0.asType(.bfloat16) }; eval(Array(s.merged.values)); return }
+        s.merged = merged(player, s.merge)
+    }
+    /// A fine-tune's own weights, baked into the parts of the base it changes.
+    func merged(_ p: Parameters, _ merge: ([MLXArray]) -> [MLXArray] = WaypointTrainer.bakeLayers) -> Parameters {
         let t = Waypoint.loraTargets
-        let out = s.merge(t.map { base[$0 + ".weight"]! } + t.map { player[$0 + ".A"]! } + t.map { player[$0 + ".B"]! })
+        let out = merge(t.map { base[$0 + ".weight"]! } + t.map { p[$0 + ".A"]! } + t.map { p[$0 + ".B"]! })
         var w = Dictionary(uniqueKeysWithValues: zip(t.map { $0 + ".weight" }, out))
-        for n in Waypoint.fullyTrained { w[n] = player[n]!.asType(.bfloat16) }
+        for n in Waypoint.fullyTrained { w[n] = p[n]!.asType(.bfloat16) }
         eval(Array(w.values))
-        s.merged = w
+        return w
+    }
+    /// (weights, A, B) → weights + B·A.
+    static func bakeLayers(_ a: [MLXArray]) -> [MLXArray] {
+        let n = a.count / 3
+        return (0 ..< n).map { (a[$0].asType(.float32) + matmul(a[2 * n + $0], a[n + $0])).asType(.bfloat16) }
     }
 
     private func pass(_ s: Practice, _ d: Drive, _ x: MLXArray, _ level: Float) -> (MLXArray, WaypointGraph.Cache) {
@@ -130,10 +139,7 @@ extension WaypointTrainer {
         }
         let playerNames = player.keys.sorted()
         let draw = compile { (a: [MLXArray]) -> [MLXArray] in [guess(Dictionary(uniqueKeysWithValues: zip(playerNames, a)), a[playerNames.count...])] }
-        let merge = compile { (a: [MLXArray]) -> [MLXArray] in
-            let n = a.count / 3
-            return (0 ..< n).map { (a[$0].asType(.float32) + matmul(a[2 * n + $0], a[n + $0])).asType(.bfloat16) }
-        }
+        let merge = compile(WaypointTrainer.bakeLayers)
         let critic = Self.part(restored, "critic.") ?? (teacherAverage?.values ?? teacher)
         let criticAdam = NamedAdam(critic, beta1: 0, rateShare: share, loss: { [unowned self] p, a in
             let s = a[1].reshaped(1, H + K, 1, 1), v = graph(p, x: (1 - s) * a[0] + s * a[6], sigma: a[1], controls: a[2], positions: a[3], masks: (a[4], a[5])).0.asType(.float32)
@@ -228,6 +234,7 @@ extension WaypointTrainer {
             }
         }
         if job.control.isStopped, step > first + begin, !isSaved { try savePlayer(s) }
+        player = s.average.values // what Play uses, and what the next stage should see
     }
 
     /// Where practice begins. The pretrained model draws clean pictures in a few steps but doesn't know

@@ -86,6 +86,11 @@ final class WaypointTrainer {
     /// How this run splits its steps. Player steps cost about five times as much as teacher steps.
     private func plan() -> Run {
         let t = d.training
+        // One stage by itself, for going over a finished world.
+        if let only = job.request.only {
+            let n = t.steps > 0 ? t.steps : only == .picture ? Self.pictureSteps : 400
+            return Run(start: step, teacher: only == .training ? n : 0, player: only == .selfPlay ? n : 0, picture: only == .picture ? n : 0, settings: "only \(only) \(n)")
+        }
         let all = t.steps > 0 ? t.steps : WorldTraining.automaticSteps(seconds: Double(data.totalChunks) * span / (tunes ? 2 : 1), clipSeconds: d.clipSeconds, engine: d.engine)
         let player = t.selfPlaySteps(of: all)
         let key = "\(t.steps)|\(t.learningRate)|\(t.selfPlayShare)|\(t.sharpensPicture)|\(t.longMemoryShare)|\(d.folders.sorted())"

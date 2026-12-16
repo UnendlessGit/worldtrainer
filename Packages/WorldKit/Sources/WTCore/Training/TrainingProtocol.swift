@@ -32,6 +32,8 @@ public struct WorldTrainingRequest: Codable, Sendable {
     /// Another world's weights to start from.
     public var startWeights: URL?
     public var memoryLimitGB: Double
+    /// Only this stage (nil = all of them).
+    public var only: TrainingPhase?
     public init(world: URL, trainRecordings: [URL], heldOutRecordings: [URL], cacheRoot: URL, pretrainedRoot: URL,
                 resumeFrom: String? = nil, startWeights: URL? = nil, memoryLimitGB: Double = 26) {
         self.world = world; self.trainRecordings = trainRecordings; self.heldOutRecordings = heldOutRecordings; self.cacheRoot = cacheRoot
