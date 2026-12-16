@@ -60,6 +60,10 @@ the layers in and out of the latents at a tenth of the rate.
    One drive that falls apart can undo all of it: on the first world a single correction 40 times the usual
    size washed the picture out for hundreds of updates. Such drives are dropped, gradients are limited to three
    times their usual size, and the rate eases off in the second half.
+
+   More practice isn't always better. With 2 h 39 min of footage the first world was at its best after a few
+   hundred practice steps, and 600 more from there scored worse at every check (0.21 to 0.24 on 12 drives,
+   from 0.173). The best checkpoint is kept for that reason, and averaging two good neighbours beat both.
 3. **Sharpening the picture.** The decoder is fine-tuned on the game (pixels, edges, and the frozen encoder's
    own features), and kept only if held-out footage really looks better.
 
