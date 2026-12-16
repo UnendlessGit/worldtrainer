@@ -6,12 +6,13 @@ import WTCore
 public enum PlayQuality: String, Codable, CaseIterable, Hashable, Sendable, Identifiable {
     case full, balanced, fast
     public var id: String { rawValue }
-    public var title: String { switch self { case .full: "Best"; case .balanced: "Balanced"; case .fast: "Fast" } }
+    public var title: String { switch self { case .full: "Careful"; case .balanced: "Balanced"; case .fast: "Fast" } }
     public var steps: Int { switch self { case .full: 4; case .balanced: 3; case .fast: 2 } }
 }
 
 public struct PlayOptions: Codable, Hashable, Sendable {
-    public var quality = PlayQuality.full
+    /// Worlds practise with three steps, so that is what they play best and in real time.
+    public var quality = PlayQuality.balanced
     /// Draws an in-between picture for every frame, doubling the frame rate on screen.
     public var smoothMotion = false
     /// Sharper full-size picture (MetalFX).

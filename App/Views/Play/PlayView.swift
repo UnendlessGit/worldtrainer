@@ -161,8 +161,8 @@ struct PlayView: View {
 
     private var qualityNote: String {
         switch p.options.quality {
-        case .full: "The cleanest picture, a touch slower than real time on an M3 Max."
-        case .balanced: "Real time on an M3 Max, and nearly as clean."
+        case .full: "One more pass over every picture, a touch slower than real time on an M3 Max."
+        case .balanced: "What worlds practise with. Real time on an M3 Max."
         case .fast: "The quickest answers to your keys, with a rougher picture."
         }
     }
