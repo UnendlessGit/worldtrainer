@@ -34,7 +34,14 @@ struct TrainingHistory {
     var lastStage: TrainingPhase { progress.last?.stage ?? metrics.last?.stage ?? .training }
 
     func metrics(in s: TrainingPhase) -> [WorldMetrics] { metrics.filter { $0.stage == s } }
-    func best(in s: TrainingPhase) -> WorldMetrics? { metrics(in: s).filter { $0.heldOut.isFinite }.min { $0.heldOut < $1.heldOut } }
+    /// The checks of a stage whose scores mean the same as its newest one's. (The long-play score used
+    /// to compare pixels; now it says how real the world looks and steers.)
+    func scored(in s: TrainingPhase) -> [WorldMetrics] {
+        let m = metrics(in: s)
+        guard let last = m.last else { return [] }
+        return m.filter { ($0.realism == nil) == (last.realism == nil) }
+    }
+    func best(in s: TrainingPhase) -> WorldMetrics? { scored(in: s).filter { $0.heldOut.isFinite }.min { $0.heldOut < $1.heldOut } }
     /// The newest smoothed loss, if the newest stage has one.
     var lastLoss: Double? { loss.last?.points.last?.value }
 

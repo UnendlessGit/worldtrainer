@@ -12,11 +12,21 @@ enum TrainCommand {
                                      cacheRoot: cache.map { URL(fileURLWithPath: $0) } ?? p.cacheRoot, pretrainedRoot: pretrained.map { URL(fileURLWithPath: $0) } ?? p.pretrainedRoot)
     }
 
+    private static func line(_ m: WorldMetrics) -> String {
+        var p = [String(format: "controls %.2f", m.controlUse)]
+        if let t = m.turning { p.append(String(format: "turns %.0f%% as fast as the game", t * 100)) }
+        if let l = m.liveliness { p.append(String(format: "liveliness %.2f", l)) }
+        func curve(_ h: [HorizonError]) -> String { h.map { String(format: "%.2f", $0.error) }.joined(separator: " ") }
+        if let r = m.realism { p.append("from real " + curve(r)) }
+        if !m.longPlay.isEmpty { p.append("from the truth " + curve(m.longPlay)) }
+        return p.joined(separator: ", ")
+    }
+
     /// Scores checkpoints on the long-drive test: `name[:teacher][@blend]`, where blend 0 is the pretrained model and 1 the checkpoint.
     static func judge(world: String, library: String, cache: String?, pretrained: String?, entries: [String], steps: [Int], preview: Bool) throws {
         let r = try request(world: world, library: library, cache: cache, pretrained: pretrained)
         try WorldTrainer(r, control: TrainingControl()) { _ in }.judge(entries, steps: steps, preview: preview) { e, n, m in
-            print(String(format: "%@, %d steps: score %.4f, steering %.2f, liveliness %.2f, %@", e, n, m.heldOut, m.controlUse, m.liveliness ?? 0, m.longPlay.map { String(format: "%.0fs %.3f", $0.seconds, $0.error) }.joined(separator: " ")))
+            print(String(format: "%@, %d steps: score %.4f | %@", e, n, m.heldOut, line(m)))
         }
     }
 
@@ -31,7 +41,7 @@ enum TrainCommand {
             switch e {
             case .progress(let p) where p.step % 50 == 0: print(String(format: "%d/%d loss %.4f  %.2f s/step  %.1f passes  %.1f GB", p.step, p.totalSteps, p.loss, p.secondsPerStep, p.passes, p.peakMemoryGB))
             case .progress: break
-            case .validation(let m): print(String(format: "check %d: held-out %.4f, controls %.2f, long play %@", m.step, m.heldOut, m.controlUse, m.longPlay.map { String(format: "%.0fs %.3f", $0.seconds, $0.error) }.joined(separator: " ")))
+            case .validation(let m): print(String(format: "check %d: held-out %.4f | %@", m.step, m.heldOut, line(m)))
             case .preparation(let p): if p.done % 25 == 0 || p.done == p.total { print("prepared \(p.done)/\(p.total)") }
             default: print(e)
             }

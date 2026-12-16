@@ -37,6 +37,8 @@ final class WaypointTrainer {
     var step = 0, runStart = 0, total = 0
     var secondsPerStep = 0.0, losses: [Float] = []
     let started = Date()
+    /// What the long-play checks compare with, made once, at the first of them.
+    var hasJudge = false, judge: RealismJudge?, turns: (steering: Steering, moments: [TurnMoment])?
     /// Chunks learned from in this run.
     var chunksSeen = 0.0
 

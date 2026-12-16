@@ -77,8 +77,13 @@ public struct WorldMetrics: Codable, Hashable, Sendable {
     /// The stage it was measured in. `heldOut` is a next-picture error while learning the game, and
     /// a long-play score while practising.
     public var phase: TrainingPhase?
-    public init(step: Int, heldOut: Double, controlUse: Double, longPlay: [HorizonError], liveliness: Double?, phase: TrainingPhase? = nil) {
-        self.phase = phase
+    /// How far its pictures are from real footage after this many seconds on its own, whatever they
+    /// show: 1 = as close as footage from other recordings.
+    public var realism: [HorizonError]?
+    /// How fast the view turns with left or right held, next to the real game at the same moments: 1 = the same.
+    public var turning: Double?
+    public init(step: Int, heldOut: Double, controlUse: Double, longPlay: [HorizonError], liveliness: Double?, phase: TrainingPhase? = nil, realism: [HorizonError]? = nil, turning: Double? = nil) {
+        self.phase = phase; self.realism = realism; self.turning = turning
         self.step = step; self.heldOut = heldOut; self.controlUse = controlUse; self.longPlay = longPlay; self.liveliness = liveliness
     }
 }

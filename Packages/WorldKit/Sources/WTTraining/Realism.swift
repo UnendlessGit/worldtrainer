@@ -63,95 +63,119 @@ final class RealismJudge {
     }
 }
 
+/// A way to turn: two opposite keys, or the mouse.
+struct Steering {
+    enum Way { case keys(left: Int, right: Int), mouse(Float) }
+    let way: Way
+
+    /// -1 = left, 1 = right, 0 = neither (or both). `c`: one chunk's controls.
+    func side(_ c: [Float]) -> Int {
+        switch way {
+        case .keys(let l, let r): c[l] > 0.9 && c[r] < 0.1 ? -1 : c[r] > 0.9 && c[l] < 0.1 ? 1 : 0
+        case .mouse(let v): c[256] < -v * 0.5 ? -1 : c[256] > v * 0.5 ? 1 : 0
+        }
+    }
+    /// The same controls with this side held instead.
+    func turned(_ c: [Float], _ side: Int) -> [Float] {
+        var c = c
+        switch way {
+        case .keys(let l, let r): c[l] = side < 0 ? 1 : 0; c[r] = side > 0 ? 1 : 0
+        case .mouse: c[256] = abs(c[256]) * Float(side)
+        }
+        return c
+    }
+}
+
+/// A moment of real play where you turn one way for a second, with what came before it.
+struct TurnMoment { var z: MLXArray; var controls: [[Float]]; var side: Int; var speed: Double }
+
 extension WaypointTrainer {
-    /// Real pictures from all over the recordings for ``RealismJudge``.
+    /// Real pictures from all over the recordings for ``RealismJudge`` (nil = too few recordings to tell).
     func makeJudge(_ count: Int = 1200) -> RealismJudge? {
-        guard let held else { return nil }
-        func pictures(_ s: ClipSampler, _ n: Int) -> MLXArray {
+        guard let held, held.longest >= shape.framesPerChunk else { return nil }
+        let f = shape.framesPerChunk, few = f == 1 ? 1 : 2
+        func pictures(_ s: ClipSampler, _ n: Int) -> MLXArray? {
             s.reseed(5)
             var out: [MLXArray] = []
-            let per = 4, hop = max(1, Int((1 / span).rounded())), T = per * hop
-            while out.count * per < n, let c = s.clip(min(T, s.longest)) {
-                let z = c.latents.asType(.float32).reshaped([c.latents.dim(0)] + shape.latentShape)
-                let x = decode(z), f = shape.framesPerChunk
-                let y = x[.stride(from: f * hop - 1, by: f * hop)]
+            while out.count < n, goesOn, let c = s.clip(few) {
+                let y = decode(c.latents.asType(.float32).reshaped([few] + shape.latentShape))[(-1)...]
                 eval(y); out.append(y)
             }
-            return concatenated(out, axis: 0)
+            return out.isEmpty ? nil : concatenated(out, axis: 0)
         }
-        let train = data!
-        return RealismJudge(bank: pictures(train, count), fresh: pictures(held, 160))
+        guard let bank = pictures(data, count), let fresh = pictures(held, 160), goesOn else { return nil }
+        return RealismJudge(bank: bank, fresh: fresh)
     }
 
-    /// Plays `seconds` from held-out moments with their own keys and reports how much it looks like the game over time.
-    func realism(_ weights: Parameters, _ j: RealismJudge, schedule: [Float], clips: Int, seconds: Double) -> [Double] {
-        let s = held ?? data!, gen = min(Int(seconds / span), s.longest - T), f = shape.framesPerChunk, hop = max(1, Int((1 / span).rounded()))
-        var sum = [Double](repeating: 0, count: gen / hop), n = 0.0
-        for (i, c) in longClips(s, T + gen, most: clips).enumerated() {
-            MLXRandom.seed(UInt64(i) + 300)
-            let x = rollout(weights, context: c.z[0 ..< T], controls: rows(c.controls), count: gen, schedule: schedule)
-            let y = decode(x)[.stride(from: f * hop - 1, by: f * hop)]
-            for (k, v) in j.score(y).enumerated() where k < sum.count { sum[k] += v }
-            n += 1
-        }
-        return sum.map { $0 / max(1, n) }
-    }
+    private var turnLength: Int { max(2, Int(1 / span)) }
 
-    /// How hard the car (or camera) turns when left or right is held, compared with the real game:
-    /// the sideways speed of the far half of the picture, in pixels per second at 512 wide.
-    func steering(_ weights: Parameters, schedule: [Float], clips: Int, left: Int = 65, right: Int = 68) -> (made: Double, real: Double) {
-        let s = held ?? data!, n = max(4, Int(2 / span)), f = shape.framesPerChunk
-        // the real game: moments where one direction is held
-        var turns: [Float: [Double]] = [1: [], -1: []]
-        for (i, file) in s.files.enumerated() {
-            var j = 1
-            while j + 3 < file.chunks {
-                let c = file.controls(j ..< j + 3), l = c.allSatisfy { $0[left] > 0.9 && $0[right] < 0.1 }, r = c.allSatisfy { $0[right] > 0.9 && $0[left] < 0.1 }
-                if l || r, !s.isLeftOut(file: i, j - 1 ..< j + 3), turns[l ? 1 : -1]!.count < 60 {
-                    let x = decode(file.latents(j ..< j + 3).asType(.float32).reshaped([3] + shape.latentShape))
-                    turns[l ? 1 : -1]!.append(Self.sideways(x[(f * 2 - 1)...], fps: d.picture.fps))
-                    j += 8
+    /// Up to `most` held-out moments of turning, from as many recordings as possible.
+    func findTurns(_ most: Int = 10) -> (steering: Steering, moments: [TurnMoment])? {
+        let s = held ?? data!, n = turnLength
+        func share(_ k: Int) -> Double { data.controls.first { $0.index == k }?.share ?? 0 }
+        let wasd = min(share(65), share(68)), arrows = min(share(37), share(39))
+        let steering: Steering
+        if max(wasd, arrows) > 0.01 { steering = Steering(way: wasd >= arrows ? .keys(left: 65, right: 68) : .keys(left: 37, right: 39)) }
+        else if data.usesMouse { steering = Steering(way: .mouse(1 / data.mouseScale)) }
+        else { return nil }
+        var found: [[TurnMoment]] = []
+        for (i, file) in s.files.enumerated() where found.count < 40 {
+            let c = file.controls(0 ..< file.chunks), side = c.map(steering.side)
+            var j = T, here: [TurnMoment] = []
+            while j + n <= file.chunks, here.count < 4 {
+                if side[j] != 0, (j ..< j + n).allSatisfy({ side[$0] == side[j] }), !s.isLeftOut(file: i, j - T ..< j + n) {
+                    let z = file.latents(j - T ..< j + n).asType(.float32).reshaped([T + n] + shape.latentShape)
+                    let v = sideways(decode(z[(T - 1)...])) * Double(-side[j]) // turning right moves the scenery left
+                    if v > 25 { here.append(TurnMoment(z: z, controls: Array(c[j - T ..< j + n]), side: side[j], speed: v)) }
+                    j += n * 4
                 } else { j += 1 }
             }
+            if !here.isEmpty { found.append(here) }
         }
-        func mean(_ a: [Double]) -> Double { a.isEmpty ? 0 : a.reduce(0, +) / Double(a.count) }
-        var made: [Double] = []
-        for (i, c) in longClips(s, T + n, most: clips).enumerated() {
-            var speed: [Double] = []
-            for (a, b) in [(left, right), (right, left)] {
-                var r = c.controls
-                for j in T ..< r.count { r[j] = [Float](repeating: 0, count: r[j].count); r[j][87] = 1; r[j][a] = 1; r[j][b] = 0 }
-                MLXRandom.seed(UInt64(i) + 500)
-                let x = decode(rollout(weights, context: c.z[0 ..< T], controls: rows(r), count: n, schedule: schedule))
-                speed.append(Self.sideways(x[(x.dim(0) / 3)...], fps: d.picture.fps))
-            }
-            made.append(speed[0] - speed[1])
-        }
-        return (mean(made), mean(turns[1]!) - mean(turns[-1]!))
+        var out: [TurnMoment] = []
+        for k in 0 ..< 4 { for f in found where k < f.count && out.count < most { out.append(f[k]) } }
+        return out.count < 3 ? nil : (steering, out)
     }
 
-    /// Average sideways speed in pixels per second, from pictures 4 frames apart (positive = the scenery moves right).
-    private static func sideways(_ x: MLXArray, fps: Double) -> Double {
-        let h = x.dim(1), w = x.dim(2)
-        // brightness of the band around the horizon, one value per column and row group, without its average
+    /// Plays those moments with the real key held and with the opposite one. How hard it turns next to
+    /// the real game, and how much further from the truth the wrong key leads. nil = stopped.
+    func steer(_ weights: Parameters, _ t: (steering: Steering, moments: [TurnMoment]), schedule: [Float]) -> (turning: Double, controlUse: Double)? {
+        var made = 0.0, real = 0.0, right = 0.0, wrong = 0.0
+        for (i, m) in t.moments.enumerated() {
+            guard goesOn else { return nil }
+            var speed: [Double] = []
+            for side in [m.side, -m.side] {
+                let r = m.controls.enumerated().map { $0.offset < T ? $0.element : t.steering.turned($0.element, side) }
+                MLXRandom.seed(UInt64(i) + 500)
+                let x = rollout(weights, context: m.z[0 ..< T], controls: rows(r), count: turnLength, schedule: schedule)
+                let e = Double(mean(square(x - m.z[T...])).item(Float.self))
+                if side == m.side { right += e } else { wrong += e }
+                speed.append(sideways(decode(concatenated([m.z[(T - 1) ..< T], x], axis: 0))))
+            }
+            made += (speed[0] - speed[1]) / 2 * Double(-m.side); real += m.speed
+        }
+        return (made / max(1, real), wrong / max(1e-9, right))
+    }
+
+    /// Average sideways speed in pixels per second, from pictures a quarter second apart (positive = the
+    /// scenery moves right). Looks at the band around the horizon.
+    private func sideways(_ x: MLXArray) -> Double {
+        let h = x.dim(1), w = x.dim(2), hop = max(1, Int((d.picture.fps / 4).rounded()))
         var g = x[0..., (h / 4) ..< (h * 5 / 8)].asType(.float32).mean(axis: -1)
         let rows = g.dim(1) / 8
         g = g[0..., 0 ..< rows * 8].reshaped(g.dim(0), rows, 8, w).mean(axis: 2)
         g = g - g.mean(axis: -1, keepDims: true)
-        let n = g.dim(0), v = g.asArray(Float.self), most = 48, hop = 4
+        let n = g.dim(0), v = g.asArray(Float.self), most = 64
         var total = 0.0, count = 0.0
-        var i = 0
-        while i + hop < n {
+        for i in stride(from: 0, to: max(0, n - hop), by: hop) {
             var best = (Float.infinity, 0)
             for d in -most ... most {
                 var e: Float = 0, m: Float = 0
                 for r in 0 ..< rows { for c in stride(from: max(0, -d), to: min(w, w - d), by: 2) { e += abs(v[(i * rows + r) * w + c] - v[((i + hop) * rows + r) * w + c + d]); m += 1 } }
-                e /= m
-                if e < best.0 { best = (e, d) }
+                if e / m < best.0 { best = (e / m, d) }
             }
             total += Double(best.1); count += 1
-            i += hop
         }
-        return count > 0 ? total / count * fps / Double(hop) : 0
+        return count > 0 ? total / count * d.picture.fps / Double(hop) : 0
     }
 }

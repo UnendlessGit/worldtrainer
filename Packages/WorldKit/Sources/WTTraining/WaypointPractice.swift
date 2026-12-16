@@ -260,10 +260,10 @@ extension WaypointTrainer {
     /// Writes a checkpoint's score into it, and keeps a copy as the best one if it is.
     private func score(_ c: CheckpointInfo, _ m: WorldMetrics) throws {
         var c = c
-        c.heldOut = m.heldOut
+        c.heldOut = m.heldOut; c.scoring = m.realism == nil ? nil : 2
         try job.package.writeInfo(c)
         job.emit(.checkpoint(c))
-        let best = job.package.checkpoints().first { $0.isBest && $0.playable != false }
+        let best = job.package.checkpoints().first { $0.isBest && $0.playable != false && $0.scoring == c.scoring }
         guard best?.heldOut == nil || m.heldOut < best!.heldOut! else { return }
         // A copy takes no extra space on this Mac's disk. The optimizers' state stays with the newest one.
         let fm = FileManager.default, dir = job.package.checkpoint(WorldPackage.best), tmp = job.package.checkpoint(".best.partial")
@@ -277,39 +277,45 @@ extension WaypointTrainer {
         job.emit(.checkpoint(c))
     }
 
-    /// Plays held-out recordings' controls for ten seconds from a real start and compares with what
-    /// really happened. nil = stopped, or no recording is long enough to tell.
-    func longCheck(_ weights: Parameters, schedule: [Float] = playSchedule) -> WorldMetrics? {
+    /// Plays held-out recordings' controls for ten seconds from real starts. How real it looks and how it
+    /// steers make the score; how far it is from what really happened is reported too.
+    /// nil = stopped, or no recording is long enough to tell.
+    func longCheck(_ weights: Parameters, schedule: [Float] = playSchedule, clips: Int = 8) -> WorldMetrics? {
         // Held-out recordings that are too short can't tell; the ones it learned from are better than nothing.
         let least = Int(2 / span), s = held.flatMap { $0.longest >= T + least ? $0 : nil } ?? data!, gen = min(Int(10 / span), s.longest - T)
         guard gen >= least else { return nil }
-        var errors = [Double](repeating: 0, count: gen), n = 0.0, lively = 0.0, different = 0.0, spread = 0.0
-        for c in longClips(s, T + gen) {
+        if !hasJudge { hasJudge = true; judge = makeJudge(); turns = findTurns(); Memory.clearCache() }
+        let f = shape.framesPerChunk, hop = max(1, Int((1 / span).rounded()))
+        var errors = [Double](repeating: 0, count: gen), n = 0.0, lively = 0.0, spread = 0.0, unreal = [Double](repeating: 0, count: gen / hop)
+        for c in longClips(s, T + gen, most: clips) {
             guard goesOn else { return nil }
-            let z = c.z, r = rows(c.controls)
+            let z = c.z
             MLXRandom.seed(UInt64(n) + 100)
-            let x = rollout(weights, context: z[0 ..< T], controls: r, count: gen, schedule: schedule), y = z[T...]
+            let x = rollout(weights, context: z[0 ..< T], controls: rows(c.controls), count: gen, schedule: schedule), y = z[T...]
             let e = mean(square(x - y), axes: [1, 2, 3]).asArray(Float.self)
             for (j, v) in e.enumerated() { errors[j] += Double(v) }
             let a = decode(x), b = decode(y)
             func detail(_ f: MLXArray) -> Double { Double((mean(abs(f[0..., 1...] - f[0..., ..<(-1)])) + mean(abs(f[0..., 0..., 1...] - f[0..., 0..., ..<(-1)]))).item(Float.self)) }
-            let q = gen * shape.framesPerChunk * 3 / 4
+            let q = gen * f * 3 / 4
             lively += detail(a[q...].asType(.float32)) / max(1e-6, detail(b[q...].asType(.float32)))
             spread += Double(MLX.variance(y).item(Float.self))
-            // the same start, steering the other way
-            var w = r
-            for j in T ..< w.count { w[j].swapAt(2 + 65, 2 + 68); w[j].swapAt(2 + 37, 2 + 39); w[j][0] = -w[j][0] }
-            MLXRandom.seed(UInt64(n) + 100)
-            let short = min(Int(3 / span), gen), o = rollout(weights, context: z[0 ..< T], controls: w, count: short, schedule: schedule)
-            different += Double(mean(square(o - y[0 ..< short])).item(Float.self)) / max(1e-6, Double(e[0 ..< short].reduce(0, +)) / Double(short))
+            if let judge { for (k, v) in judge.score(a[.stride(from: f * hop - 1, by: f * hop)]).enumerated() where k < unreal.count { unreal[k] += v } }
             n += 1
         }
         guard n > 0, spread > 0 else { return nil }
         // 1 = no more alike than two random moments of the game
-        let scale = 1 / max(1e-6, 2 * spread), curve = errors.map { $0 * scale }
+        let scale = 1 / max(1e-6, 2 * spread), curve = errors.map { $0 * scale }, l = lively / n
         let points = [0.25, 1, 3, 6, 10].map { max(1, Int(($0 / span).rounded())) }.filter { $0 <= gen }.map { HorizonError(seconds: Double($0) * span, error: curve[$0 - 1]) }
-        let l = lively / n, score = curve.reduce(0, +) / Double(gen) * (1 + abs(log(max(l, 0.05))))
-        return WorldMetrics(step: step, heldOut: score, controlUse: different / n, longPlay: points, liveliness: l, phase: .selfPlay)
+        var t: (turning: Double, controlUse: Double)?
+        if let turns { t = steer(weights, turns, schedule: schedule); if t == nil { return nil } }
+        var m = WorldMetrics(step: step, heldOut: curve.reduce(0, +) / Double(gen) * (1 + abs(log(max(l, 0.05)))), controlUse: t?.controlUse ?? 1, longPlay: points, liveliness: l, phase: .selfPlay, turning: t?.turning)
+        if judge != nil, !unreal.isEmpty {
+            let r = unreal.map { $0 / n }
+            m.realism = r.enumerated().map { HorizonError(seconds: Double(($0.offset + 1) * hop) * span, error: $0.element) }
+            // 0 = looks and steers like the real game
+            m.heldOut = max(0, r.reduce(0, +) / Double(r.count) - 1) + (t.map { 0.2 * min(2, abs(log(max(0.05, $0.turning)))) } ?? 0)
+        }
+        return m
     }
 
     func longClips(_ s: ClipSampler, _ want: Int, most: Int = 8) -> [(z: MLXArray, controls: [[Float]])] {

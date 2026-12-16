@@ -9,6 +9,8 @@ public struct CheckpointInfo: Codable, Hashable, Sendable, Identifiable {
     /// false while a pretrained world is still "Learning the game": it plays like the untrained
     /// model until "Practising long play" has begun. nil or true = plays what it learned.
     public var playable: Bool?
+    /// What `heldOut` is made of (nil = pixels only, 2 = how real it looks and steers). Only equal ones can be compared.
+    public var scoring: Int?
     public var id: String { name }
     public init(name: String, step: Int, date: Date = Date(), heldOut: Double? = nil, playable: Bool? = nil) {
         self.name = name; self.step = step; self.date = date; self.heldOut = heldOut; self.playable = playable

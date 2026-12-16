@@ -317,11 +317,14 @@ struct LastCheckCard: View {
                 }
                 LazyVGrid(columns: [GridItem(.flexible(), spacing: 10, alignment: .top), GridItem(.flexible(), spacing: 10, alignment: .top)], spacing: 14) {
                     if long {
-                        metric("Long-play score", String(format: "%.3f", metrics.heldOut), "Playing on its own\(metrics.longPlay.map(\.seconds).max().map { " for up to \(Self.seconds($0))" } ?? ""). 0 is identical to the real game, 1 is two random moments\(trend(metrics.heldOut, before?.heldOut)).")
+                        metric("Long-play score", String(format: "%.3f", metrics.heldOut), "Playing on its own\(metrics.longPlay.map(\.seconds).max().map { " for up to \(Self.seconds($0))" } ?? ""). \(metrics.realism == nil ? "0 is identical to the real game, 1 is two random moments" : "0 looks and steers just like the real game")\(trend(metrics.heldOut, before.flatMap { ($0.realism == nil) == (metrics.realism == nil) ? $0.heldOut : nil })).")
                     } else {
                         metric("Next pictures", String(format: "%.4f", metrics.heldOut), "Error on recordings it never saw. Lower is better\(trend(metrics.heldOut, before?.heldOut)).")
                     }
                     metric("Listens to keys", String(format: "%.2f×", metrics.controlUse), controlNote, color: metrics.controlUse < 1.05 ? Theme.warning : Theme.text)
+                    if let t = metrics.turning {
+                        metric("Steering", "\(Int((t * 100).rounded()))%", t < 0.6 ? "Turns more lazily than the real game." : t > 1.5 ? "Turns harder than the real game." : "Turns about as fast as the real game.", color: t < 0.4 ? Theme.warning : Theme.text)
+                    }
                     if let l = metrics.liveliness {
                         metric("Liveliness", "\(Int((l * 100).rounded()))%", l < 0.7 ? "The picture washes out in long play." : l > 1.35 ? "Busier than the real game in long play." : "Stays as lively as the real game.", color: l < 0.7 ? Theme.warning : Theme.text)
                     }
@@ -339,7 +342,7 @@ struct LastCheckCard: View {
                                 Text(String(format: "%.2f", h.error)).font(Theme.font(12, .medium)).monospacedDigit().foregroundStyle(Theme.text2).frame(width: 36, alignment: .trailing)
                             }
                         }
-                        Text("0 is the same picture, 1 is as different as two random moments.").font(Theme.font(11)).foregroundStyle(Theme.faint).fixedSize(horizontal: false, vertical: true)
+                        Text("0 is the same picture, 1 is as different as two random moments. Worlds invent what they can't see, so this grows even when all is well.").font(Theme.font(11)).foregroundStyle(Theme.faint).fixedSize(horizontal: false, vertical: true)
                     }
                 }
             }
