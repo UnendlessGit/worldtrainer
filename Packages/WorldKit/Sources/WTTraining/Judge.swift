@@ -5,14 +5,21 @@ import WTModel
 
 extension WorldTrainer {
     /// The long-drive test for any checkpoint, always on the same held-out moments. Entries are `name[:teacher][@blend]`.
-    public func judge(_ entries: [String], steps: [Int], preview: Bool, report: (String, Int, WorldMetrics) -> Void) throws {
+    public func judge(_ entries: [String], steps: [Int], preview: Bool, clips: Int = 12, report: (String, Int, WorldMetrics) -> Void) throws {
         Memory.cacheLimit = 1 << 30
         let t = WaypointTrainer(self, try package.read())
         try t.prepareJudging()
+        let judge = t.makeJudge()
+        if judge == nil { print("not enough held-out footage for the realism test") }
         for e in entries {
             let w = try t.weights(for: e)
             for n in steps {
                 let schedule = Waypoint.playSchedule(steps: n)
+                if let judge {
+                    let r = t.realism(w, judge, schedule: schedule, clips: clips, seconds: 12), v = t.steering(w, schedule: schedule, clips: clips)
+                    print(e, n, "steps: distance from real footage (1 = real)", r.map { String(format: "%.2f", $0) }.joined(separator: " "), String(format: "average %.3f", r.reduce(0, +) / Double(r.count)),
+                          String(format: "| turns %.0f px/s, the real game %.0f", v.made, v.real))
+                }
                 if let m = t.longCheck(w, schedule: schedule) { report(e, n, m) }
                 if preview { t.step += 1; try t.preview(w, schedule: schedule, seconds: 12, moment: 0) }
                 Memory.clearCache()

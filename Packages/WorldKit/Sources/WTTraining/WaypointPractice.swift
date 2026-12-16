@@ -312,11 +312,11 @@ extension WaypointTrainer {
         return WorldMetrics(step: step, heldOut: score, controlUse: different / n, longPlay: points, liveliness: l, phase: .selfPlay)
     }
 
-    private func longClips(_ s: ClipSampler, _ want: Int) -> [(z: MLXArray, controls: [[Float]])] {
+    func longClips(_ s: ClipSampler, _ want: Int, most: Int = 8) -> [(z: MLXArray, controls: [[Float]])] {
         // Always the same moments: eventful ones from different recordings.
         var out: [(MLXArray, [[Float]])] = []
         let long = s.files.enumerated().filter { $0.element.chunks >= want }.sorted { $0.element.chunks > $1.element.chunks }
-        for (f, file) in long where out.count < 8 {
+        for (f, file) in long where out.count < most {
             // From its middle, or the free stretch nearest to it.
             let middle = (file.chunks - want) / 2
             guard let a = (0 ... file.chunks - want).sorted(by: { abs($0 - middle) < abs($1 - middle) }).first(where: { !s.isLeftOut(file: f, $0 ..< $0 + want) }) else { continue }

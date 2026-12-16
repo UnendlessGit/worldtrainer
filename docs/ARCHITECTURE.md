@@ -25,7 +25,11 @@
    a chunk *shows*. Without that shift, keys were paired with pictures 190 ms too early.
 5. **Sampling.** Key changes, turning and moving pictures come up more often than standing still.
 
-Prepared data is memory-mapped, so the size of the library doesn't matter for memory.
+Prepared data is memory-mapped and made piece by piece, so neither the size of the library nor the length of a
+recording matters for memory. Parts left out in AgentTrainer are read live each time training starts.
+
+Whatever trains a world holds a lock on `training.lock` in its package, so the app and `wtctl` never train,
+reset or delete the same world at once.
 
 ## The model (Pretrained)
 
@@ -48,6 +52,10 @@ the layers in and out of the latents at a tenth of the rate.
    pictures, and moves along the difference between what the teacher and a critic think of them (distribution
    matching with self-forcing). 40% of drives borrow controls from another recording, so it practises moves
    nobody recorded. Draws in 3 steps.
+
+   It starts part of the way from the pretrained model (clean in a few steps, doesn't know the game) to the
+   teacher (knows the game, needs many steps). How far is measured on held-out drives each time. On the first
+   world, starting at the pretrained model itself cost about 200 updates just to catch up with that blend.
 3. **Sharpening the picture.** The decoder is fine-tuned on the game (pixels, edges, and the frozen encoder's
    own features), and kept only if held-out footage really looks better.
 
@@ -57,6 +65,10 @@ the layers in and out of the latents at a tenth of the rate.
 - *Controls*: how much worse the next picture gets with left and right swapped, on clips that turn.
 - *Long play*: plays held-out controls for 10 s and compares with what really happened. 1 = as different as two
   random moments. Combined with how much detail is left, this picks the best checkpoint.
+- The two above compare pixels, so they favour a blur over a sharp picture that guessed differently. `wtctl judge`
+  adds two that don't: how far pictures are from the nearest real footage, as macOS's image recognition sees
+  them (1 = as close as footage from other recordings), and how fast the view turns with left or right held,
+  next to the real game.
 - *Compare* in Play: how many seconds the world stays clearly the same place as the recording.
 
 ## Play
