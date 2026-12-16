@@ -83,14 +83,17 @@ extension WaypointTrainer {
         d.position += 1
     }
 
+    /// A real start, then controls for up to half a minute: the recording's own for a while, then
+    /// stretches from others. So any recording can start a long drive, however short it is.
     private func newDrive(_ s: Practice) -> Drive {
         let H = history
-        var n = min(H + longestDrive, data.longest); n -= (n - H) % fresh
-        while n > H + fresh, data.clip(n) == nil { n -= fresh }
-        let c = data.clip(n)!
+        var n = min(H + fresh * data.int(1 ..< 7), data.longest); n -= max(0, n - H) % fresh
+        while n > H, data.clip(n) == nil { n -= fresh }
+        let c = data.clip(max(H, n))!
         var r = rows(c.controls)
-        if data.random() < 0.4, let other = data.clip(n) { r = Array(r[..<H]) + rows(other.controls)[H...] }
-        let d = Drive(rows: r, t0: data.int(0 ..< 512), length: n), z = tokens(c.latents)
+        if data.random() < 0.4 { r = Array(r[..<H]) }
+        while r.count < H + longestDrive, let other = data.clip(min(data.longest, fresh * data.int(1 ..< 7))) { r += rows(other.controls) }
+        let d = Drive(rows: r, t0: data.int(0 ..< 512), length: min(r.count, H + longestDrive)), z = tokens(c.latents[0 ..< H])
         for j in 0 ..< H { remember(s, d, z[j].reshaped(1, 1, N, shape.patchWidth)) }
         return d
     }
@@ -139,7 +142,7 @@ extension WaypointTrainer {
         })
         let playerAdam = NamedAdam(player, beta1: 0, rateShare: share, loss: { p, a in [0.5 * mean(square(guess(p, a[1...]) - a[0]))] })
         criticAdam.load(restored, prefix: "critic-adam."); playerAdam.load(restored, prefix: "player-adam.")
-        let s = Practice(critic: critic, criticAdam: criticAdam, playerAdam: playerAdam, average: MovingAverage(player, decay: 0.98), merge: merge, clean: wide, draw: draw)
+        let s = Practice(critic: critic, criticAdam: criticAdam, playerAdam: playerAdam, average: MovingAverage(player, decay: 0.995, share: 0.25), merge: merge, clean: wide, draw: draw)
         restored = [:]
         bake(s)
         // Everything the teacher trained on (its moments) can go now.
@@ -149,11 +152,11 @@ extension WaypointTrainer {
         func noise() -> Float { let u = Float(0.02 + 0.96 * data.random()); return 2 * u / (1 + u) }
         func clean(_ p: Parameters, _ x: MLXArray, _ rest: [MLXArray]) -> MLXArray { let r = s.clean([x] + rest + names.map { p[$0]! })[0]; eval(r); return r }
         let warm = criticAdam.step == 0 ? Self.criticWarmUp : 0, first = step - begin
-        var clock = Date(), timed = 0, gaps: [Float] = []
+        var clock = Date(), timed = 0, gaps: [Float] = [], dropped = 0
         for k in (begin + 1 - warm) ... steps {
             job.control.wait()
             if job.control.isStopped { break }
-            if s.drive == nil || s.drive!.position + K > s.drive!.length || data.random() > 0.5 { s.drive = newDrive(s) }
+            if s.drive == nil || s.drive!.position + K > s.drive!.length || data.random() > 0.8 { s.drive = newDrive(s) }
             let d = s.drive!, fromStart = d.position == H
             let seen = play(s, d), end = d.position, from = end - H - K
             let chunks = (from ..< end).map { $0 + d.t0 }, new = Array(chunks.suffix(K))
@@ -171,23 +174,30 @@ extension WaypointTrainer {
             let known = fromStart ? H : 0
             func levels(_ f: () -> Float) -> MLXArray { MLXArray((0 ..< H + K).map { $0 < known ? 0 : f() }, [1, H + K]) }
 
+            var fellApart = false
             if k > begin {
                 let n = noise(), sig = levels { n }, w = sig.reshaped(1, H + K, 1, 1), noisy = (1 - w) * whole + w * MLXRandom.normal(whole.shape)
                 let own = clean(s.critic, noisy, [sig, controls, at, m.local, m.global])
                 var real = clean(frozen, noisy, [sig, controls, at, m.local, m.global])
                 real = real + (Self.controlGuidance - 1) * (real - clean(frozen, noisy, [sig, controls * 0, at, m.local, m.global]))
-                let a = own[0..., H...], b = real[0..., H...]
-                let size = maximum(mean(abs(drawn - b), axes: [2, 3], keepDims: true), MLXArray(Float(0.02)))
-                let target = drawn - (a - b) / size
-                let rate = 3e-5 * d0Rate * min(1, Double(playerAdam.step + 1) / 20)
-                let (p, out) = playerAdam.update(player, rate: Float(rate), inputs: [target] + inputs)
-                player = p; s.average.add(p)
-                let gap = mean(abs(a - b))
-                eval(out + [gap] + Array(p.values) + playerAdam.arrays + Array(s.average.values.values))
-                gaps.append(gap.item(Float.self))
-                bake(s)
+                let a = own[0..., H...], b = real[0..., H...], off = mean(abs(a - b)).item(Float.self)
+                // Now and then a drive falls apart completely. There is nothing to learn from it, and
+                // one such correction, dozens of times the usual size, can throw the whole world off.
+                let usual = gaps.suffix(50).sorted()
+                fellApart = !off.isFinite || (usual.count >= 10 && off > 4 * usual[usual.count / 2])
+                if fellApart { s.drive = nil; dropped += 1 } else {
+                    let size = maximum(mean(abs(drawn - b), axes: [2, 3], keepDims: true), MLXArray(Float(0.02)))
+                    let target = drawn - (a - b) / size
+                    // Smaller steps at the end: this kind of learning circles around its goal instead of settling on it.
+                    let left = 1 - Double(k) / Double(max(1, steps)), rate = 3e-5 * d0Rate * min(1, Double(playerAdam.step + 1) / 20) * min(1, 0.15 + 0.85 * left / 0.5)
+                    let (p, out) = playerAdam.update(player, rate: Float(rate), inputs: [target] + inputs)
+                    player = p; s.average.add(p)
+                    eval(out + Array(p.values) + playerAdam.arrays + Array(s.average.values.values))
+                    gaps.append(off)
+                    bake(s)
+                }
             }
-            for _ in 0 ..< Self.criticStepsPerStep {
+            for _ in 0 ..< (fellApart ? 0 : Self.criticStepsPerStep) {
                 let n = noise(), same = data.random() < 0.6, sig = levels { same ? n : noise() }
                 let (p, out) = criticAdam.update(s.critic, rate: Float(1e-4 * min(1, Double(criticAdam.step + 1) / 20)), inputs: [whole, sig, controls, at, m.local, m.global, MLXRandom.normal(whole.shape)])
                 s.critic = p
@@ -209,6 +219,7 @@ extension WaypointTrainer {
                 // Saved first, so stopping during a check loses nothing.
                 let saved = checks ? try savePlayer(s) : nil
                 job.emit(.phase(.validating, ""))
+                if dropped > 0 { job.emit(.log("\(dropped) drives that fell apart were left out")); dropped = 0 }
                 let weights = playable(s.average.values)
                 if let saved, let m = longCheck(weights) { job.emit(.validation(m)); try score(saved, m) }
                 if shows, !job.control.isStopped { try preview(weights, schedule: Self.playSchedule, seconds: 12) }
@@ -260,7 +271,7 @@ extension WaypointTrainer {
     /// Writes a checkpoint's score into it, and keeps a copy as the best one if it is.
     private func score(_ c: CheckpointInfo, _ m: WorldMetrics) throws {
         var c = c
-        c.heldOut = m.heldOut; c.scoring = m.realism == nil ? nil : 2
+        c.heldOut = m.heldOut; c.scoring = m.realism == nil ? nil : 3
         try job.package.writeInfo(c)
         job.emit(.checkpoint(c))
         let best = job.package.checkpoints().first { $0.isBest && $0.playable != false && $0.scoring == c.scoring }
@@ -277,27 +288,28 @@ extension WaypointTrainer {
         job.emit(.checkpoint(c))
     }
 
-    /// Plays held-out recordings' controls for ten seconds from real starts. How real it looks and how it
-    /// steers make the score; how far it is from what really happened is reported too.
+    /// Plays on from real starts for 24 seconds: the recording's controls for the first ten, then the same
+    /// again. How real it looks and how it steers make the score; how far the first ten seconds are from
+    /// what really happened is reported too.
     /// nil = stopped, or no recording is long enough to tell.
-    func longCheck(_ weights: Parameters, schedule: [Float] = playSchedule, clips: Int = 8) -> WorldMetrics? {
+    func longCheck(_ weights: Parameters, schedule: [Float] = playSchedule, clips: Int = 6) -> WorldMetrics? {
         // Held-out recordings that are too short can't tell; the ones it learned from are better than nothing.
         let least = Int(2 / span), s = held.flatMap { $0.longest >= T + least ? $0 : nil } ?? data!, gen = min(Int(10 / span), s.longest - T)
         guard gen >= least else { return nil }
         if !hasJudge { hasJudge = true; judge = makeJudge(); turns = findTurns(); Memory.clearCache() }
-        let f = shape.framesPerChunk, hop = max(1, Int((1 / span).rounded()))
-        var errors = [Double](repeating: 0, count: gen), n = 0.0, lively = 0.0, spread = 0.0, unreal = [Double](repeating: 0, count: gen / hop)
+        let f = shape.framesPerChunk, hop = max(1, Int((1 / span).rounded())), far = max(gen, Int(24 / span))
+        var errors = [Double](repeating: 0, count: gen), n = 0.0, lively = 0.0, spread = 0.0, unreal = [Double](repeating: 0, count: far / hop)
         for c in longClips(s, T + gen, most: clips) {
             guard goesOn else { return nil }
             let z = c.z
             MLXRandom.seed(UInt64(n) + 100)
-            let x = rollout(weights, context: z[0 ..< T], controls: rows(c.controls), count: gen, schedule: schedule), y = z[T...]
-            let e = mean(square(x - y), axes: [1, 2, 3]).asArray(Float.self)
+            let keys = c.controls + (gen ..< max(gen + 1, far)).map { c.controls[T + $0 % gen] }
+            let x = rollout(weights, context: z[0 ..< T], controls: rows(keys), count: far, schedule: schedule), y = z[T...]
+            let e = mean(square(x[0 ..< gen] - y), axes: [1, 2, 3]).asArray(Float.self)
             for (j, v) in e.enumerated() { errors[j] += Double(v) }
             let a = decode(x), b = decode(y)
             func detail(_ f: MLXArray) -> Double { Double((mean(abs(f[0..., 1...] - f[0..., ..<(-1)])) + mean(abs(f[0..., 0..., 1...] - f[0..., 0..., ..<(-1)]))).item(Float.self)) }
-            let q = gen * f * 3 / 4
-            lively += detail(a[q...].asType(.float32)) / max(1e-6, detail(b[q...].asType(.float32)))
+            lively += detail(a[(far * f * 3 / 4)...].asType(.float32)) / max(1e-6, detail(b[(gen * f * 3 / 4)...].asType(.float32)))
             spread += Double(MLX.variance(y).item(Float.self))
             if let judge { for (k, v) in judge.score(a[.stride(from: f * hop - 1, by: f * hop)]).enumerated() where k < unreal.count { unreal[k] += v } }
             n += 1

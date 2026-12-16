@@ -317,7 +317,7 @@ struct LastCheckCard: View {
                 }
                 LazyVGrid(columns: [GridItem(.flexible(), spacing: 10, alignment: .top), GridItem(.flexible(), spacing: 10, alignment: .top)], spacing: 14) {
                     if long {
-                        metric("Long-play score", String(format: "%.3f", metrics.heldOut), "Playing on its own\(metrics.longPlay.map(\.seconds).max().map { " for up to \(Self.seconds($0))" } ?? ""). \(metrics.realism == nil ? "0 is identical to the real game, 1 is two random moments" : "0 looks and steers just like the real game")\(trend(metrics.heldOut, before.flatMap { ($0.realism == nil) == (metrics.realism == nil) ? $0.heldOut : nil })).")
+                        metric("Long-play score", String(format: "%.3f", metrics.heldOut), "Playing on its own\((metrics.realism ?? metrics.longPlay).map(\.seconds).max().map { " for up to \(Self.seconds($0))" } ?? ""). \(metrics.realism == nil ? "0 is identical to the real game, 1 is two random moments" : "0 looks and steers just like the real game")\(trend(metrics.heldOut, before.flatMap { ($0.realism == nil) == (metrics.realism == nil) ? $0.heldOut : nil })).")
                     } else {
                         metric("Next pictures", String(format: "%.4f", metrics.heldOut), "Error on recordings it never saw. Lower is better\(trend(metrics.heldOut, before?.heldOut)).")
                     }

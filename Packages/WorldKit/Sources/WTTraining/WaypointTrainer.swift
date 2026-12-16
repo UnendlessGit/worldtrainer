@@ -48,7 +48,7 @@ final class WaypointTrainer {
         shape = tunes ? .waypoint : .scratch(dim: d.scratch.dim, layers: d.scratch.layers, memory: d.scratch.context)
         N = shape.tokens
         T = tunes ? 16 : d.scratch.context + 16
-        history = tunes ? 8 : d.scratch.context; fresh = tunes ? 8 : 16; longestDrive = tunes ? 48 : 160
+        history = tunes ? 8 : d.scratch.context; fresh = tunes ? 8 : 16; longestDrive = tunes ? 128 : 384
     }
     /// Seconds of game per chunk.
     var span: Double { Double(shape.framesPerChunk) / d.picture.fps }

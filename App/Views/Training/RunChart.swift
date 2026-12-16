@@ -90,7 +90,7 @@ struct ChartCard: View {
         case (.loss, .selfPlay): "How far its own play still is from what it learned. This one jumps around; the held-out chart says more."
         case (.loss, .picture): "How much its final pictures differ from the real ones."
         case (.loss, _): "How wrong the world is on the clips it learns from. It falls quickly at first, then slowly."
-        case (.heldOut, .selfPlay) where history.metrics(in: .selfPlay).last?.realism != nil: "Long-play score: how unlike the real game it looks and steers while playing ten seconds on its own, from recordings it never learned from. 0 is just like the real game."
+        case (.heldOut, .selfPlay) where history.metrics(in: .selfPlay).last?.realism != nil: "Long-play score: how unlike the real game it looks and steers while playing 24 seconds on its own, from recordings it never learned from. 0 is just like the real game."
         case (.heldOut, .selfPlay): "Long-play score: how far it drifts while playing up to ten seconds on its own, on recordings it never learned from. 0 is identical to what really happened, 1 is as different as two random moments."
         case (.heldOut, _): "Error of the very next pictures, on recordings it never learned from. When it stops falling, more footage helps more than more training."
         case (.longPlay, _): "How far its picture is from the real one after so many seconds on its own. 0 is identical, 1 is as different as two random moments. It always grows with time; lower lines are better."

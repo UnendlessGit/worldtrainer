@@ -3,13 +3,13 @@ import WTCore
 import WTTraining
 
 enum TrainCommand {
-    static func request(world: String, library: String, cache: String?, pretrained: String?) throws -> WorldTrainingRequest {
+    static func request(world: String, library: String, cache: String?, pretrained: String?, from: String? = nil) throws -> WorldTrainingRequest {
         let package = WorldPackage(url: URL(fileURLWithPath: world)), d = try package.read(), p = AppPaths.standard
         let fs = LibraryFileSystem(root: URL(fileURLWithPath: library))
         let recs = d.folders.flatMap { fs.recordings(in: $0.isEmpty ? fs.root : fs.root.appendingPathComponent($0), recursive: false) }.filter { !d.leftOut.contains($0.meta.id) }
         let split = HeldOut.split(recs, id: { $0.meta.id }, share: d.training.validationShare)
         return WorldTrainingRequest(world: package.url, trainRecordings: split.train.map(\.url), heldOutRecordings: split.heldOut.map(\.url),
-                                     cacheRoot: cache.map { URL(fileURLWithPath: $0) } ?? p.cacheRoot, pretrainedRoot: pretrained.map { URL(fileURLWithPath: $0) } ?? p.pretrainedRoot)
+                                     cacheRoot: cache.map { URL(fileURLWithPath: $0) } ?? p.cacheRoot, pretrainedRoot: pretrained.map { URL(fileURLWithPath: $0) } ?? p.pretrainedRoot, resumeFrom: from)
     }
 
     private static func line(_ m: WorldMetrics) -> String {
@@ -31,8 +31,8 @@ enum TrainCommand {
     }
 
     /// Trains a world from the command line, with the same code the app's engine runs.
-    static func run(world: String, library: String, cache: String?, pretrained: String?) throws {
-        let r = try request(world: world, library: library, cache: cache, pretrained: pretrained)
+    static func run(world: String, library: String, cache: String?, pretrained: String?, from: String?) throws {
+        let r = try request(world: world, library: library, cache: cache, pretrained: pretrained, from: from)
         print("\(r.trainRecordings.count) recordings to learn from, \(r.heldOutRecordings.count) held out")
         let control = TrainingControl()
         signal(SIGINT, SIG_IGN)

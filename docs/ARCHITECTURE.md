@@ -50,12 +50,16 @@ the layers in and out of the latents at a tenth of the rate.
 2. **Practising long play (the player).** Ordinary training makes a few-step model blurry: the loss halved
    while rollouts melted within 3 s. So the player never trains on that loss. It plays on from its own
    pictures, and moves along the difference between what the teacher and a critic think of them (distribution
-   matching with self-forcing). 40% of drives borrow controls from another recording, so it practises moves
-   nobody recorded. Draws in 3 steps.
+   matching with self-forcing). Drives go on for up to 32 s, with controls borrowed from other recordings, so
+   any recording can start a long one and it practises moves nobody recorded. Draws in 3 steps.
 
    It starts part of the way from the pretrained model (clean in a few steps, doesn't know the game) to the
    teacher (knows the game, needs many steps). How far is measured on held-out drives each time. On the first
    world, starting at the pretrained model itself cost about 200 updates just to catch up with that blend.
+
+   One drive that falls apart can undo all of it: on the first world a single correction 40 times the usual
+   size washed the picture out for hundreds of updates. Such drives are dropped, gradients are limited to three
+   times their usual size, and the rate eases off in the second half.
 3. **Sharpening the picture.** The decoder is fine-tuned on the game (pixels, edges, and the frozen encoder's
    own features), and kept only if held-out footage really looks better.
 
@@ -63,12 +67,14 @@ the layers in and out of the latents at a tenth of the rate.
 
 - *Next-picture error* on held-out recordings, at the noise levels Play uses.
 - *Controls*: how much worse the next picture gets with left and right swapped, on clips that turn.
-- *Long play*: plays held-out controls for 10 s and compares with what really happened. 1 = as different as two
-  random moments. Combined with how much detail is left, this picks the best checkpoint.
-- The two above compare pixels, so they favour a blur over a sharp picture that guessed differently. `wtctl judge`
-  adds two that don't: how far pictures are from the nearest real footage, as macOS's image recognition sees
-  them (1 = as close as footage from other recordings), and how fast the view turns with left or right held,
-  next to the real game.
+- *Long-play score*: plays on from held-out moments for 24 s and asks two things. How far are its pictures from
+  the nearest real footage, as macOS's image recognition sees them (1 = as close as footage from other
+  recordings)? And how fast does the view turn with left or right held, next to the real game at the same
+  moments? 0 = just like the real game. This picks the best checkpoint.
+- *Difference over time*: the first 10 s next to what really happened. It compares pixels, so it favours a blur
+  over a sharp picture that guessed differently, and only informs.
+- `wtctl judge` runs the same test on any checkpoint, on blends with the pretrained model (`name:teacher@0.6`)
+  and on averages (`a+b`).
 - *Compare* in Play: how many seconds the world stays clearly the same place as the recording.
 
 ## Play
