@@ -33,8 +33,8 @@
             }
           ],
           "glass" : true,
-          "image-name" : "globe.png",
-          "name" : "globe",
+          "image-name" : "planet.png",
+          "name" : "planet",
           "position" : {
             "scale" : 0.3,
             "translation-in-points" : [
