@@ -148,7 +148,7 @@ extension WaypointTrainer {
         })
         let playerAdam = NamedAdam(player, beta1: 0, rateShare: share, loss: { p, a in [0.5 * mean(square(guess(p, a[1...]) - a[0]))] })
         criticAdam.load(restored, prefix: "critic-adam."); playerAdam.load(restored, prefix: "player-adam.")
-        let s = Practice(critic: critic, criticAdam: criticAdam, playerAdam: playerAdam, average: MovingAverage(player, decay: 0.995, share: 0.25), merge: merge, clean: wide, draw: draw)
+        let s = Practice(critic: critic, criticAdam: criticAdam, playerAdam: playerAdam, average: MovingAverage(player, decay: 0.995, share: 0.25, after: begin), merge: merge, clean: wide, draw: draw)
         var gaps = earlierLosses(.selfPlay, done: begin)
         restored = [:]
         bake(s)
@@ -196,7 +196,7 @@ extension WaypointTrainer {
                     let size = maximum(mean(abs(drawn - b), axes: [2, 3], keepDims: true), MLXArray(Float(0.02)))
                     let target = drawn - (a - b) / size
                     // Smaller steps at the end: this kind of learning circles around its goal instead of settling on it.
-                    let left = 1 - Double(k) / Double(max(1, steps)), rate = 3e-5 * d0Rate * min(1, Double(playerAdam.step + 1) / 20) * min(1, 0.15 + 0.85 * left / 0.5)
+                    let left = 1 - Double(k) / Double(max(1, steps)), rate = playerRate * min(1, Double(playerAdam.step + 1) / 20) * min(1, 0.15 + 0.85 * left / 0.5)
                     let (p, out) = playerAdam.update(player, rate: Float(rate), inputs: [target] + inputs)
                     player = p; s.average.add(p)
                     eval(out + Array(p.values) + playerAdam.arrays + Array(s.average.values.values))
@@ -218,7 +218,7 @@ extension WaypointTrainer {
                 if timed > 0 { secondsPerStep = Date().timeIntervalSince(clock) / Double(timed) }
                 if timed >= 50 { clock = Date(); timed = 0 }
                 losses = Array(gaps.suffix(50))
-                progress(rate: 3e-5 * d0Rate, phase: .selfPlay)
+                progress(rate: playerRate, phase: .selfPlay)
             }
             // These steps take about five times as long as the first stage's, so it looks five times as often (in steps).
             let t = self.d.training, checks = k % max(25, t.validateEvery * 2 / 5) == 0 || k == steps, shows = k % max(25, t.previewEvery / 5) == 0 || k == steps
@@ -269,6 +269,10 @@ extension WaypointTrainer {
     }
 
     private var d0Rate: Double { d.training.learningRate / 1e-4 }
+    /// A world of its own changes every weight it has, a fine-tune only small low-rank parts. At the fine-tune's
+    /// rate a world from scratch jumped between better and much worse from one check to the next (1.13, 1.71, 1.12);
+    /// at a third it got better at every check, and at a tenth it hardly moved in 400 updates.
+    private var playerRate: Double { 3e-5 * d0Rate * (tunes ? 1 : 0.3) }
 
     @discardableResult
     private func savePlayer(_ s: Practice, losses: [Float]) throws -> CheckpointInfo {

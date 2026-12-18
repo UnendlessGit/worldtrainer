@@ -64,6 +64,17 @@ the layers in and out of the latents at a tenth of the rate.
    More practice isn't always better. With 2 h 39 min of footage the first world was at its best after a few
    hundred practice steps, and 600 more from there scored worse at every check (0.21 to 0.24 on 12 drives,
    from 0.173). The best checkpoint is kept for that reason, and averaging two good neighbours beat both.
+   Worlds from scratch practise at a third of the fine-tune's rate. They change every weight, not small low-rank
+   parts, and at the full rate each update moved them so far that checks jumped between better and much worse
+   (1.13, 1.71, 1.12 on 12 drives). At a third the score improved at every check (1.55, 1.35, 1.28, 1.12 over 400
+   updates on 6 drives); at a tenth it hardly moved. The dot grid comes from the first stage:
+   drawn in 3 steps, its teacher already puts 10 to 30 times the real game's pattern into every patch, and practice
+   is what takes it out. The bigger limit is the first stage itself: with 2 h 39 min of footage it melts within a
+   few seconds and barely reacts to the keys, so practice can't make it as good as a fine-tune.
+
+   Going on after a stop keeps the average of the weights averaging slowly. Restarting it let the next few
+   updates outweigh everything before them: four updates after a resume took a scratch world from 1.12 to 1.82 and
+   into a grid of dots.
 3. **Sharpening the picture.** The decoder is fine-tuned on the game (pixels, edges, and the frozen encoder's
    own features), and kept only if held-out footage really looks better.
 

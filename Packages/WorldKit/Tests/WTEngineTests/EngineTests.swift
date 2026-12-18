@@ -96,6 +96,12 @@ struct EngineTests {
         let (_, l) = one.update(p, rate: 0, inputs: [MLXArray([1] as [Float])]); eval(l + one.arrays)
         #expect(one.v[0].item(Float.self) < before * 2) // a gradient 100 times the usual counts as three times, not a hundred
     }
+    /// Going on after a stop keeps averaging slowly: a few noisy updates must not outweigh the average they start from.
+    @Test func averageGoesOnAfterAStop() {
+        var fresh = MovingAverage(["x": MLXArray([0] as [Float])], decay: 0.995, share: 0.25), later = MovingAverage(["x": MLXArray([0] as [Float])], decay: 0.995, share: 0.25, after: 1000)
+        for _ in 0 ..< 4 { fresh.add(["x": MLXArray([1] as [Float])]); later.add(["x": MLXArray([1] as [Float])]) }
+        #expect(fresh.values["x"]!.item(Float.self) > 0.9 && later.values["x"]!.item(Float.self) < 0.03)
+    }
     /// The first loss after a stop is an average that goes on, not one lucky or unlucky step.
     @Test func lossGoesOnAfterAStop() throws {
         let w = WorldPackage(url: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".wtworld"))

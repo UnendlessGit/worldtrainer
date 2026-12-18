@@ -235,7 +235,7 @@ final class WaypointTrainer {
     private func learnGame(from begin: Int, to steps: Int) throws {
         job.emit(.phase(.training, ""))
         if teacherAdam == nil {
-            teacherAverage = MovingAverage(teacher, decay: 0.998)
+            teacherAverage = MovingAverage(teacher, decay: 0.998, after: begin)
             teacherAdam = NamedAdam(teacher, rateShare: share, loss: { [unowned self] in self.teacherLoss($0, $1) })
             teacherAdam.load(restored, prefix: "teacher-adam.")
         }

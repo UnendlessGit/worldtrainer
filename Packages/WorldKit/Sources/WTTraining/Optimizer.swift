@@ -79,7 +79,9 @@ struct MovingAverage {
     let decay: Float, start: Float
     private var n = 0
     /// Averages over about the last 1 / (1 - decay) updates, or over the last `share` of them while there are fewer.
-    init(_ v: [String: MLXArray], decay: Float, share: Float = 0.1) { values = v; self.decay = decay; start = 1 / share }
+    /// `after`: updates already averaged before a stop. Without it, going on would let the next few updates outweigh
+    /// everything before them, and a few noisy ones are far from the average.
+    init(_ v: [String: MLXArray], decay: Float, share: Float = 0.1, after: Int = 0) { values = v; self.decay = decay; start = 1 / share; n = after }
     mutating func add(_ p: [String: MLXArray]) {
         n += 1
         let d = min(decay, 1 - 1 / (Float(n) / start + 1.1))
